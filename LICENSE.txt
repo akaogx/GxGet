@@ -1,0 +1,13 @@
+GxGet 1.3.3
+Copyright (c) 2026 Gx. Todos os direitos reservados.
+
+Este programa e propriedade de Gx. E proibida a copia, distribuicao,
+modificacao ou venda sem autorizacao por escrito do autor.
+
+O GxGet usa bibliotecas e ferramentas de terceiros (Python, PySide6/Qt,
+pycaw, comtypes, psutil e yt-dlp), cada uma com suas proprias licencas. O
+yt-dlp e usado para resolver e baixar midia do YouTube e do SoundCloud; o
+Equalizer APO, quando instalado para o volume acima de 100%, e um projeto
+gratuito e de codigo aberto com licenca propria. As fotos e os videos buscados
+no Pinterest, no TikTok, no YouTube e no SoundCloud sao de autoria de
+terceiros e ficam apenas em cache local para uso pessoal de quem pesquisa.
