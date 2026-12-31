@@ -1410,9 +1410,9 @@ class Widget(QWidget):
         self.search: SearchBox | None = None
         self.glow = bool(self.config.get("glow", True))
         # player local: toca as músicas no próprio widget, separado do Spotify
-        # força True (padrão novo) — ignora config antigo que podia ter false
-        self.local_player = True
-        self.config["local_player"] = True
+        # força False (padrão: Spotify) — ignora config antigo que podia ter true
+        self.local_player = False
+        self.config["local_player"] = False
         self.energy, self.peak, self.spin = 0.0, .2, 0.0
         self._meter_silent = 0.0
         self.search_open = False
@@ -2687,9 +2687,6 @@ class Widget(QWidget):
         self._place_search_results()
         self.search_results.show()
         self.search_results.setCurrentRow(0)
-        # auto-play do primeiro resultado
-        if results:
-            QTimer.singleShot(100, lambda: self._play_search_result(0))
         self.update()
 
     def _make_search_placeholder(self, px: int) -> QIcon:
