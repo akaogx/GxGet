@@ -39,7 +39,7 @@ os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 
 from boost import Boost
 from music_player import (MusicSearcher, TrackResult, WidgetMusicPlayer, link_source,
-                          music_cover_url)
+                          music_cover_url, warm_spotify_search)
 from pinterest import PinterestFeed, query_cache_dir as pinterest_cache_dir
 from spotify_backend import SpotifyBackend, TrackState
 from storage import (CLIP_EXTS, MEDIA_EXTS as STORAGE_MEDIA_EXTS, TIKTOK_EXTS,
@@ -1541,7 +1541,7 @@ class Widget(QWidget):
         self._spotify_boost_at = 0.0
         self.spotify_cover_loaded.connect(self._on_spotify_cover)
         self._search_prefetch = QTimer(self, singleShot=True, timeout=self._prefetch_music_search)
-        self._search_prefetch.setInterval(650)
+        self._search_prefetch.setInterval(380)
         self.search.textChanged.connect(self._on_search_text_changed)
         self.music_searcher = MusicSearcher(self)
         self.music_searcher.results_ready.connect(self._on_music_results)
@@ -2555,6 +2555,9 @@ class Widget(QWidget):
         self.search_kind = kind
         self.vol_open = False
         self.search_open = True
+        if kind == "spotify" and not self.local_player:
+            # já sobe o navegador da busca do Spotify enquanto o usuário digita
+            warm_spotify_search()
         self._search_items = []
         self._tiktok_items = []
         self.search_results.clear()

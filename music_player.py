@@ -20,11 +20,16 @@ Nesses links os endereços de mídia são resolvidos na hora com o yt-dlp (nada
 """
 from __future__ import annotations
 
+import atexit
+import base64
+import gzip
 import html
 import json
 import os
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -189,7 +194,7 @@ def parse_spotify_dom(dom: str, limit: int = 8) -> list[TrackResult]:
 
 
 _SPOTIFY_LOCK = threading.Lock()  # um navegador headless por vez no perfil compartilhado
-_SPOTIFY_BUDGETS = (3000, 7000)   # tempo "virtual" da página: o 1º já basta quase sempre
+_SPOTIFY_BUDGETS = (3000, 7000)   # tempo "virtual" da página no método antigo (reserva)
 _SPOTIFY_BROWSER_FLAGS = (
     "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
     "--disable-extensions", "--disable-sync", "--disable-default-apps",
@@ -198,25 +203,318 @@ _SPOTIFY_BROWSER_FLAGS = (
     "--no-service-autorun", "--password-store=basic", "--disable-breakpad",
     "--metrics-recording-only", "--no-pings", "--disable-domain-reliability",
     "--disable-client-side-phishing-detection", "--disable-background-mode",
-    "--disk-cache-size=20971520",
+    "--window-size=1280,900",
 )
 
 
 def _spotify_profile() -> str:
-    """Perfil fixo do navegador headless no temp: as próximas buscas iniciam ~3 s mais rápido."""
+    """Perfil fixo do navegador headless no temp: as próximas buscas iniciam mais rápido."""
     profile = os.path.join(tempfile.gettempdir(), "GxGet_navegador")
     os.makedirs(profile, exist_ok=True)
     return profile
 
 
-def _search_spotify(query: str, limit: int = 8) -> list[TrackResult]:
-    """Pesquisa faixas no Spotify pelo site público, sem login nem API key.
+def _clear_profile_locks(profile: str) -> None:
+    for name in ("DevToolsActivePort", "SingletonLock", "SingletonCookie",
+                 "SingletonSocket", "lockfile"):
+        try:
+            os.remove(os.path.join(profile, name))
+        except OSError:
+            pass
 
-    Usa Edge/Chrome em modo headless com um perfil reaproveitado (início mais
-    rápido); cada resultado vem com url spotify:track:<id>, que o app do
-    Spotify toca. Se a página ainda não tiver carregado os resultados, repete
-    uma vez com mais tempo de espera.
+
+class _WebSocket:
+    """Cliente WebSocket mínimo (RFC 6455, sem dependências) para falar com o DevTools."""
+
+    def __init__(self, url: str, timeout: float = 15.0):
+        u = urllib.parse.urlparse(url)
+        self.sock = socket.create_connection((u.hostname, u.port), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        path = u.path + ("?" + u.query if u.query else "")
+        request = (f"GET {path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\n"
+                   "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                   f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        self.sock.sendall(request.encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("websocket fechou no handshake")
+            buf += chunk
+        head, self._buf = buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise ConnectionError("websocket recusado")
+
+    def _read(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise ConnectionError("websocket fechado")
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def send(self, text: str) -> None:
+        data = text.encode("utf-8")
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        n = len(data)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", n)
+        header += mask
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(bytes(header) + masked)
+
+    def recv(self, timeout: float = 20.0) -> str:
+        self.sock.settimeout(timeout)
+        frags = b""
+        while True:
+            b0, b1 = self._read(2)
+            fin, opcode = b0 & 0x80, b0 & 0x0F
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read(8))[0]
+            mask = self._read(4) if (b1 & 0x80) else b""
+            payload = self._read(n)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x9:  # ping
+                self.sock.sendall(b"\x8a\x80" + os.urandom(4))
+                continue
+            if opcode == 0x8:  # close
+                raise ConnectionError("websocket fechado pelo navegador")
+            if opcode in (0x1, 0x2, 0x0):
+                frags += payload
+                if fin:
+                    return frags.decode("utf-8", "replace")
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class _DevTools:
+    """Chamadas JSON-RPC do Chrome DevTools Protocol sobre o WebSocket."""
+
+    def __init__(self, ws: _WebSocket):
+        self.ws = ws
+        self._id = 0
+
+    def call(self, method: str, params: dict | None = None, timeout: float = 20.0) -> dict:
+        self._id += 1
+        mid = self._id
+        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            msg = json.loads(self.ws.recv(timeout=max(0.05, end - time.monotonic())))
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(str(msg["error"]))
+                return msg.get("result") or {}
+        raise TimeoutError(method)
+
+    def js(self, expression: str, timeout: float = 10.0):
+        res = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True},
+                        timeout=timeout)
+        return (res.get("result") or {}).get("value")
+
+
+class _SpotifyBrowser:
+    """Edge/Chrome headless mantido aberto e controlado por CDP.
+
+    O método antigo (--dump-dom) abria um navegador novo a cada busca (~7 s, às vezes
+    falhava com o perfil travado). Aqui o navegador sobe uma vez, é aquecido quando a
+    busca abre e cada pesquisa é só uma navegação na mesma aba (~1,5 s).
     """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen | None = None
+        self._ws: _WebSocket | None = None
+        self._cdp: _DevTools | None = None
+        self._seq = 0
+
+    def _launch_locked(self, exe: str, profile: str) -> bool:
+        _clear_profile_locks(profile)
+        kwargs: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cmd = [exe, *_SPOTIFY_BROWSER_FLAGS, "--remote-debugging-port=0",
+               "--user-data-dir=" + profile, "about:blank"]
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)
+        except Exception:
+            return False
+        port_file = os.path.join(profile, "DevToolsActivePort")
+        port = None
+        end = time.monotonic() + 12.0
+        while time.monotonic() < end:
+            if proc.poll() is not None:
+                break
+            try:
+                with open(port_file, "r", encoding="utf-8") as fh:
+                    lines = fh.read().strip().splitlines()
+                if lines:
+                    port = int(lines[0])
+                    break
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        cdp = ws = None
+        if port is not None:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list",
+                                            timeout=5) as resp:
+                    targets = json.loads(resp.read().decode("utf-8", "replace"))
+                page = next((t for t in targets if t.get("type") == "page"
+                             and t.get("webSocketDebuggerUrl")), None)
+                if page is None:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/new?about:blank",
+                                                timeout=5) as resp:
+                        page = json.loads(resp.read().decode("utf-8", "replace"))
+                ws = _WebSocket(page["webSocketDebuggerUrl"])
+                cdp = _DevTools(ws)
+                cdp.call("Page.enable", timeout=5)
+            except Exception:
+                cdp = None
+                if ws is not None:
+                    ws.close()
+                ws = None
+        if cdp is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return False
+        self._proc, self._ws, self._cdp = proc, ws, cdp
+        return True
+
+    def _ensure_locked(self) -> bool:
+        if (self._cdp is not None and self._proc is not None
+                and self._proc.poll() is None):
+            return True
+        self._close_locked()
+        browsers = _browser_candidates()
+        if not browsers:
+            return False
+        profile = _spotify_profile()
+        if self._launch_locked(browsers[0], profile):
+            return True
+        fresh = tempfile.mkdtemp(prefix="GxGet_nav_")
+        for exe in browsers:
+            if self._launch_locked(exe, fresh):
+                return True
+        return False
+
+    def _close_locked(self) -> None:
+        cdp, self._cdp = self._cdp, None
+        ws, self._ws = self._ws, None
+        if cdp is not None:
+            try:
+                cdp.call("Browser.close", timeout=1.0)
+            except Exception:
+                pass
+        if ws is not None:
+            ws.close()
+        proc, self._proc = self._proc, None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def warm(self) -> None:
+        """Sobe o navegador e já abre a busca do Spotify em segundo plano."""
+        with self._lock:
+            if not self._ensure_locked():
+                return
+            try:
+                self._cdp.call("Page.navigate", {"url": "https://open.spotify.com/search"},
+                               timeout=5)
+            except Exception:
+                self._close_locked()
+
+    def search(self, query: str, limit: int = 8) -> list[TrackResult] | None:
+        """Pesquisa faixas no site do Spotify; None se o navegador falhar."""
+        with self._lock:
+            if not self._ensure_locked():
+                return None
+            self._seq += 1
+            marker = f"gx={self._seq}"
+            url = ("https://open.spotify.com/search/" + urllib.parse.quote(query, safe="")
+                   + "/tracks?" + marker)
+            try:
+                self._cdp.call("Page.navigate", {"url": url}, timeout=10)
+            except Exception:
+                self._close_locked()
+                return None
+            start = time.monotonic()
+            end = start + 14.0
+            while time.monotonic() < end:
+                raw = None
+                try:
+                    raw = self._cdp.js(
+                        "JSON.stringify({u:location.href,r:document.readyState,"
+                        "n:document.querySelectorAll('a[href*=\"/track/\"]').length,"
+                        "t:(document.body?document.body.innerText.slice(0,3000):'')})",
+                        timeout=4)
+                except Exception:
+                    raw = None
+                if raw:
+                    try:
+                        st = json.loads(raw)
+                    except ValueError:
+                        st = {}
+                    if marker in str(st.get("u", "")) and st.get("n", 0) > 0:
+                        html = ""
+                        try:
+                            html = self._cdp.js("document.documentElement.outerHTML",
+                                                timeout=6) or ""
+                        except Exception:
+                            html = ""
+                        parsed = parse_spotify_dom(html, limit)
+                        if parsed:
+                            return parsed
+                    elif (marker in str(st.get("u", "")) and st.get("r") == "complete"
+                          and time.monotonic() - start > 0.8):
+                        text = str(st.get("t", "")).lower()
+                        if any(msg in text for msg in (
+                                "nenhum resultado", "no results found", "não encontramos",
+                                "nao encontramos", "não foi possível")):
+                            return []
+                time.sleep(0.12)
+            return []
+
+
+_SPOTIFY_BROWSER = _SpotifyBrowser()
+atexit.register(_SPOTIFY_BROWSER.close)
+
+
+def warm_spotify_search() -> None:
+    """Aquece o navegador da busca do Spotify (chamado ao abrir o campo de busca)."""
+    threading.Thread(target=_SPOTIFY_BROWSER.warm, daemon=True).start()
+
+
+def _search_spotify_dumpdom(query: str, limit: int = 8) -> list[TrackResult]:
+    """Reserva: abre o navegador uma vez com --dump-dom (mais lento, sem CDP)."""
     url = "https://open.spotify.com/search/" + urllib.parse.quote(query, safe="") + "/tracks"
     browsers = _browser_candidates()
     if not browsers:
@@ -226,7 +524,8 @@ def _search_spotify(query: str, limit: int = 8) -> list[TrackResult]:
         profile = _spotify_profile()
         for budget in _SPOTIFY_BUDGETS:
             for exe in browsers:
-                cmd = [exe, *_SPOTIFY_BROWSER_FLAGS, "--user-data-dir=" + profile,
+                _clear_profile_locks(profile)
+                cmd = [exe, *_SPOTIFY_BROWSER_FLAGS,
                        f"--virtual-time-budget={budget}", "--dump-dom", url]
                 kwargs: dict = {"capture_output": True, "timeout": 40}
                 if sys.platform == "win32":
@@ -240,6 +539,19 @@ def _search_spotify(query: str, limit: int = 8) -> list[TrackResult]:
                 if results:
                     return results
     return parse_spotify_dom(dom, limit)
+
+
+def _search_spotify(query: str, limit: int = 8) -> list[TrackResult]:
+    """Pesquisa faixas no site público do Spotify, sem login nem API key.
+
+    Usa um Edge/Chrome headless reaproveitado via DevTools (rápido e sem o
+    problema de perfil travado); se o navegador não subir, tenta o método
+    antigo de --dump-dom.
+    """
+    results = _SPOTIFY_BROWSER.search(query, limit)
+    if results is not None:
+        return results
+    return _search_spotify_dumpdom(query, limit)
 
 
 def _search_itunes(query: str, limit: int = 6) -> list[TrackResult]:
@@ -264,7 +576,88 @@ def _search_itunes(query: str, limit: int = 6) -> list[TrackResult]:
     return out
 
 
-def _search_youtube(query: str, limit: int = 6) -> list[TrackResult]:
+_YT_DURATION = re.compile(r"^(\d+):(\d{1,2})(?::(\d{1,2}))?$")
+
+
+def _collect_video_renderers(node, out: list, cap: int) -> None:
+    if len(out) >= cap:
+        return
+    if isinstance(node, dict):
+        v = node.get("videoRenderer")
+        if isinstance(v, dict):
+            out.append(v)
+            return
+        for value in node.values():
+            if len(out) >= cap:
+                return
+            if isinstance(value, (dict, list)):
+                _collect_video_renderers(value, out, cap)
+    elif isinstance(node, list):
+        for value in node:
+            if len(out) >= cap:
+                return
+            if isinstance(value, (dict, list)):
+                _collect_video_renderers(value, out, cap)
+
+
+def _search_youtube_http(query: str, limit: int = 8) -> list[TrackResult]:
+    """Lê a página de resultados do YouTube direto (rápido, sem abrir o yt-dlp)."""
+    url = "https://www.youtube.com/results?" + urllib.parse.urlencode(
+        {"search_query": query, "hl": "pt", "gl": "BR"})
+    req = urllib.request.Request(url, headers={
+        "User-Agent": _UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+        "Accept-Encoding": "gzip, identity",
+        "Cookie": "CONSENT=YES+cb; SOCS=CAI",
+    })
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = resp.read()
+        if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+            data = gzip.decompress(data)
+    page = data.decode("utf-8", "replace")
+    found = re.search(r"var ytInitialData\s*=\s*(\{.*?\});\s*</script>", page, re.S)
+    if not found:
+        found = re.search(r'ytInitialData"\s*:\s*(\{.*?\})\s*,\s*"ytInitialPlayerResponse', page, re.S)
+    if not found:
+        return []
+    try:
+        data_json = json.loads(found.group(1))
+    except ValueError:
+        return []
+    nodes: list = []
+    _collect_video_renderers(data_json, nodes, limit * 4)
+    out: list[TrackResult] = []
+    seen: set[str] = set()
+    for v in nodes:
+        vid = str(v.get("videoId") or "").strip()
+        title = "".join(part.get("text", "") for part in
+                        (v.get("title", {}).get("runs") or [])).strip()
+        if not title:
+            title = str(v.get("title", {}).get("simpleText") or "").strip()
+        if not vid or not title or vid in seen:
+            continue
+        seen.add(vid)
+        runs = (v.get("ownerText", {}).get("runs")
+                or v.get("longBylineText", {}).get("runs") or [])
+        artist = str(runs[0].get("text", "") if runs else "").strip() or "YouTube"
+        dur_text = str(v.get("lengthText", {}).get("simpleText") or "").strip()
+        dur = 0.0
+        dm = _YT_DURATION.match(dur_text)
+        if dm:
+            a, b, c = dm.groups()
+            dur = (float(int(a) * 3600 + int(b) * 60 + int(c)) if c is not None
+                   else float(int(a) * 60 + int(b)))
+        thumbs = v.get("thumbnail", {}).get("thumbnails") or []
+        cover = thumbs[-1].get("url", "") if thumbs else ""
+        out.append(TrackResult(title=title, artist=artist, duration=dur, cover_url=cover,
+                               video_id=vid, source="youtube"))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _search_youtube_ytdlp(query: str, limit: int = 6) -> list[TrackResult]:
     import yt_dlp
 
     opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True,
@@ -284,6 +677,16 @@ def _search_youtube(query: str, limit: int = 6) -> list[TrackResult]:
         out.append(TrackResult(title=title, artist=artist, duration=dur, cover_url=cover,
                                video_id=vid, source="youtube"))
     return out
+
+
+def _search_youtube(query: str, limit: int = 6) -> list[TrackResult]:
+    try:
+        results = _search_youtube_http(query, limit)
+        if results:
+            return results
+    except Exception:
+        pass
+    return _search_youtube_ytdlp(query, limit)
 
 
 def _track_from_info(info: dict, kind: str, fallback_url: str) -> TrackResult | None:
@@ -373,7 +776,6 @@ class MusicSearcher(QObject):
         self._inflight: dict[str, int] = {}
         self._lock = threading.Lock()
 
-    @staticmethod
     @staticmethod
     def _key(query: str, use_youtube: bool = False) -> str:
         mode = "yt" if use_youtube else "sp"
