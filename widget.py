@@ -17,14 +17,14 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import quote
 
-from PySide6.QtCore import (QByteArray, QEasingCurve, QPointF, QRectF, QSize, Qt, QTimer,
+from PySide6.QtCore import (QByteArray, QEasingCurve, QPoint, QPointF, QRectF, QSize, Qt, QTimer,
                             QUrl, QVariantAnimation, Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QConicalGradient, QCursor, QDesktopServices, QDragEnterEvent, QDropEvent, QFont, QFontMetricsF,
                            QGuiApplication, QIcon, QImage, QImageReader, QLinearGradient,
                            QPainter, QPainterPath, QPen, QPixmap, QRadialGradient)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QApplication, QFileDialog, QLineEdit, QListWidget,
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QLineEdit, QListWidget,
                                QListWidgetItem, QMenu, QMessageBox, QSystemTrayIcon, QWidget)
 
 # O runtime embarcadivel usa um arquivo ._pth e nao coloca a pasta do script no
@@ -73,10 +73,21 @@ PINTEREST_DIR = DATA_DIR / "pinterest"
 TIKTOK_DIR = DATA_DIR / "tiktok"
 
 SHADOW = 18
-ASPECT = 1359 / 1179
+ASPECT = 1359 / 1179  # altura / largura do formato Retrato (padrão)
 MIN_W, MAX_W, STEP = 220, 1100, 30
 PRESETS = [("Pequeno", 240), ("Médio", 300), ("Grande", 380),
            ("Extra grande", 500), ("Gigante", 680)]
+# Formatos retangulares do widget: (nome exibido, chave salva, altura / largura)
+FORMATS = (
+    ("Retrato", "retrato", ASPECT),
+    ("Quadrado", "quadrado", 1.0),
+    ("Paisagem", "paisagem", 9 / 16),
+    ("Cinema", "cinema", 9 / 21),
+)
+FORMAT_ASPECT = {key: factor for _, key, factor in FORMATS}
+DEFAULT_FORMAT = "retrato"
+# Velocidades de reprodução dos GIFs e vídeos (0,5x a 3x)
+PLAY_SPEEDS = (0.5, 1.0, 1.5, 2.0, 3.0)
 # transições suaves: esmaecer (crossfade) e esmaecer com um leve zoom
 TRANSITIONS = ("fade", "zoom_in", "zoom_out")
 GREEN = QColor(30, 215, 96)
@@ -85,14 +96,14 @@ BOOST_HINT = "Acima de 100%: instale o Equalizer APO (INSTALAR-BOOST.bat)"
 FRAMINGS = (100, 92, 85, 78, 70)  # % do enquadramento; abaixo de 100 afasta a foto
 FACE_PHOTOS = ("02-foto", "03-foto", "04-foto", "05-foto", "07-foto",
                "08-foto", "11-foto")  # closes de rosto: já começam afastadas (com a borda esticada)
-ADJUST_ZOOM_MIN, ADJUST_ZOOM_MAX = 1.0, 4.0  # zoom do ajuste livre do vídeo no fundo
+ADJUST_ZOOM_MIN, ADJUST_ZOOM_MAX = 1.0, 4.0  # zoom do ajuste livre (fotos, GIFs e vídeos)
 VIDEO_FPS = (30, 60, 120, 240)  # fluidez (quadros por segundo) do vídeo no fundo
 # Menu lateral (design system próprio):
 #  - MENU_W / MENU_MIN_H: largura e altura-base em unidades de escala (s do cartão)
 #  - MENU_ITEMS: (chave, rótulo, ícone, tipo) — tipo: action | toggle
 #  - MENU_SECTIONS: agrupamento visual, na ordem exibida; "@fps" é o bloco de fluidez
 MENU_W = 232
-MENU_MIN_H = 532
+MENU_MIN_H = 620
 MENU_ITEMS = (
     ("menu_item_0", "Música", "note", "action"),
     ("menu_player", "Player local", "headphones", "localplayer"),
@@ -107,10 +118,67 @@ MENU_ITEMS = (
 MENU_BY_KEY = {key: (key, label, icon, kind) for key, label, icon, kind in MENU_ITEMS}
 MENU_SECTIONS = (
     ("Música", ("menu_item_0", "menu_player")),
-    ("Vídeo", ("menu_item_4", "menu_item_5", "@fps")),
+    ("Vídeo", ("menu_item_4", "menu_item_5", "@speed", "@fps")),
     ("Conteúdo", ("menu_item_1", "menu_item_2", "menu_item_3")),
-    ("Sistema", ("menu_item_7", "menu_item_8")),
+    ("Sistema", ("@format", "menu_item_7", "menu_item_8")),
 )
+
+
+def speed_label(value: float) -> str:
+    """Texto do chip de velocidade: 0,5x, 1x, 1,5x..."""
+    return f"{float(value):g}".replace(".", ",") + "x"
+
+
+def speed_key(value: float) -> str:
+    return f"menu_speed_{float(value):g}"
+
+
+# Blocos segmentados do menu (desenhados antes de "Armazenamento"):
+# (chave do bloco, rótulo, [(chave do chip, texto), ...])
+MENU_SEGMENTS = (
+    (
+        "menu_format",
+        "FORMATO DO WIDGET",
+        tuple((f"menu_fmt_{key}", name) for name, key, _ in FORMATS),
+    ),
+    (
+        "menu_speed",
+        "VELOCIDADE (GIFS E VÍDEOS)",
+        tuple((speed_key(value), speed_label(value)) for value in PLAY_SPEEDS),
+    ),
+    (
+        "menu_fps",
+        "FLUIDEZ DO VÍDEO",
+        tuple((f"menu_fps_{value}", f"{value}") for value in VIDEO_FPS),
+    ),
+)
+MENU_SEGMENT_KEYS = tuple(key for key, *_ in MENU_SEGMENTS)
+MENU_CHIP_KEYS = tuple(chip for _, _, chips in MENU_SEGMENTS for chip, _ in chips)
+
+# ---------------- sistema visual (tokens) ----------------
+# Grade de 8 px (meia unidade = 4) para espaçamento; raios, durações e curvas
+# únicos para menu, diálogos e (nas próximas fases) o restante do app.
+GRID = 8
+SP = {n: n * GRID for n in (1, 2, 3, 4, 6)}  # 8, 16, 24, 32, 48
+RADII = {"sm": 8, "md": 12, "lg": 16, "xl": 24}
+DUR = {"press": 0.12, "hover": 0.18, "menu": 0.30, "screen": 0.28}
+MOTION_SPRING = (420.0, 34.0)       # (rigidez, amortecimento) do menu
+PILL_SPRING = (520.0, 38.0)         # indicador deslizante dos segmentados
+SURFACE = {
+    "hi": QColor(34, 34, 40, 240),
+    "base": QColor(24, 24, 28, 242),
+    "lo": QColor(18, 18, 22, 245),
+    "text": QColor(255, 255, 255),
+    "text_dim": 150,
+    "border": 88,
+    "danger": QColor("#FF6961"),
+    "danger_bg": QColor(255, 69, 58, 38),
+    "on": QColor("#30D158"),
+    "off": QColor(120, 120, 128, 92),
+    "off_hover": QColor(120, 120, 128, 126),
+    "chip": QColor(118, 118, 128, 62),
+    "chip_on": QColor(99, 99, 102, 235),
+}
 
 
 def video_crop_rect(iw: float, ih: float, band: tuple[float, float] | None,
@@ -301,6 +369,61 @@ def ease(x: float) -> float:
     return 4 * x ** 3 if x < .5 else 1 - (-2 * x + 2) ** 3 / 2
 
 
+def ease_out_cubic(x: float) -> float:
+    x = max(0.0, min(1.0, x))
+    return 1.0 - (1.0 - x) ** 3
+
+
+def mix_color(a: QColor, b: QColor, t: float) -> QColor:
+    """Interpola duas cores (RGBA) sem sair do intervalo."""
+    t = max(0.0, min(1.0, float(t)))
+    return QColor(
+        round(a.red() + (b.red() - a.red()) * t),
+        round(a.green() + (b.green() - a.green()) * t),
+        round(a.blue() + (b.blue() - a.blue()) * t),
+        round(a.alpha() + (b.alpha() - a.alpha()) * t),
+    )
+
+
+def reduce_motion_enabled() -> bool:
+    """True quando o sistema pediu para reduzir movimento (Windows)."""
+    env = os.environ.get("GXGET_REDUCE_MOTION")
+    if env is not None:
+        return env.strip() not in ("", "0", "false", "False", "no")
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            enabled = ctypes.c_int(1)
+            # SPI_GETCLIENTAREAANIMATION: animações de interface do Windows
+            if ctypes.windll.user32.SystemParametersInfoW(
+                    0x1042, 0, ctypes.byref(enabled), 0):
+                return not bool(enabled.value)
+        except Exception:
+            pass
+    return False
+
+
+def spring_step(x: float, v: float, target: float, dt: float,
+                stiffness: float = None, damping: float = None) -> tuple[float, float, bool]:
+    """Passo de mola amortecida (subdividido para estabilidade a 60 fps).
+
+    Devolve (posição, velocidade, ainda_animando); pode ser reinterrompida no
+    meio mantendo x e v (retarget suave).
+    """
+    stiff, damp = MOTION_SPRING if stiffness is None else (stiffness, damping or 0.0)
+    dt = max(0.0, min(0.1, dt))
+    h = 1.0 / 120.0
+    while dt > 1e-6:
+        s = min(h, dt)
+        a = stiff * (target - x) - damp * v
+        v += a * s
+        x += v * s
+        dt -= s
+    if abs(target - x) < 0.0015 and abs(v) < 0.015:
+        return target, 0.0, False
+    return x, v, True
+
+
 def accent_from(image: QImage) -> QColor:
     """Cor viva predominante da capa; verde do Spotify se a capa for neutra."""
     small = image.scaled(24, 24).convertToFormat(QImage.Format.Format_RGB32)
@@ -431,6 +554,7 @@ class Photos:
         self._deck: list[int] = []
         self._anim: dict[int, tuple[list[QImage], list[float], float]] = {}
         self._anim_kind: dict[int, bool] = {}
+        self.speed = 1.0  # velocidade dos GIFs animados (1.0 = normal)
 
     @property
     def count(self) -> int:
@@ -506,7 +630,7 @@ class Photos:
         if anim is None or anim[2] <= 0:
             return 0
         _, ends, total = anim
-        t = (max(0.0, elapsed) * 1000.0) % total
+        t = (max(0.0, elapsed) * 1000.0 * self.speed) % total
         for i, end in enumerate(ends):
             if t < end:
                 return i
@@ -534,10 +658,38 @@ class Photos:
         self._cache.clear()
 
     def get(self, index: int, w: float, h: float, dpr: float,
-            elapsed: float = 0.0) -> tuple[QPixmap, QPixmap]:
-        """(nítida com 8% de folga para o movimento, desfocada para o vidro)."""
-        tw, th = int(w * dpr * 1.08), int(h * dpr * 1.08)
+            elapsed: float = 0.0, free: tuple | None = None) -> tuple[QPixmap, QPixmap]:
+        """(nítida com 8% de folga para o movimento, desfocada para o vidro).
+
+        free = (zoom, cx, cy) aplica o ajuste livre (recorte do arquivo original).
+        """
         image, frame_no = self.frame(index, elapsed)
+        if free is not None:
+            zoom, cx, cy = free
+            tw, th = max(1, round(w * dpr)), max(1, round(h * dpr))
+            key = (index, tw, th, frame_no, "free", round(float(zoom), 3),
+                   round(float(cx), 4), round(float(cy), 4))
+            if key not in self._cache:
+                iw, ih = max(1, image.width()), max(1, image.height())
+                src = video_crop_rect(iw, ih, None, tw, th, zoom, cx, cy)
+                canvas = QImage(tw, th, QImage.Format.Format_ARGB32_Premultiplied)
+                canvas.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(canvas)
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawImage(QRectF(0, 0, tw, th), image, src)
+                painter.end()
+                sharp = QPixmap.fromImage(canvas)
+                blur = canvas
+                smooth = Qt.TransformationMode.SmoothTransformation
+                for width in (160, 64, 28):
+                    blur = blur.scaledToWidth(width, smooth)
+                for width in (56, 120, 260):
+                    blur = blur.scaledToWidth(width, smooth)
+                if len(self._cache) >= 12:
+                    self._cache.pop(next(iter(self._cache)))
+                self._cache[key] = (sharp, QPixmap.fromImage(blur))
+            return self._cache[key]
+        tw, th = int(w * dpr * 1.08), int(h * dpr * 1.08)
         key = (index, tw, th, frame_no)
         if key not in self._cache:
             scaled = image.scaled(
@@ -731,12 +883,14 @@ class MenuPanel(QWidget):
     def leaveEvent(self, _) -> None:
         if self.owner.hot.startswith("menu"):
             self.owner.hot = ""
+        self.owner.menu_pressed = ""
 
     def mousePressEvent(self, e) -> None:
         if e.button() == Qt.MouseButton.LeftButton:
             name = self._name_at(e.position())
             self.pressed = name
             if name:
+                self.owner.menu_pressed = name
                 e.accept()
                 return
         super().mousePressEvent(e)
@@ -745,6 +899,7 @@ class MenuPanel(QWidget):
         if e.button() != Qt.MouseButton.LeftButton:
             return
         pressed, self.pressed = self.pressed, ""
+        self.owner.menu_pressed = ""
         if pressed and self._name_at(e.position()) == pressed and self.owner.menu_open:
             self.owner.click(pressed)
 
@@ -763,6 +918,398 @@ class MenuPanel(QWidget):
         # fechou por clique fora/ESC do próprio Popup: mantém o estado do app coerente
         if self.owner.menu_open and not self.owner._closing_menu:
             self.owner.close_menu()
+
+
+class StorageDialog(QDialog):
+    """Tela 'Armazenamento e limpeza' no sistema visual do app.
+
+    Sem moldura, em vidro translúcido, e com morph: nasce do item do menu que
+    a acionou e volta para o mesmo lugar ao fechar. Preserva os mesmos textos,
+    botões e ações do diálogo anterior.
+    """
+
+    W = 480
+    PAD = 24
+    SHADOW = 22
+    BTN_H = 36
+    BTN_GAP = 8
+
+    BUTTONS = (
+        ("tt", "Limpar TikTok", "normal"),
+        ("pin", "Limpar Pinterest", "normal"),
+        ("clip", "Limpar videoclipes", "normal"),
+        ("all", "Limpar todos os downloads", "danger"),
+        ("open", "Abrir pasta", "ghost"),
+        ("close", "Fechar", "primary"),
+    )
+
+    def __init__(self, owner: "Widget", text: str, source_rect: QRectF | None = None):
+        super().__init__(owner, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.NoDropShadowWindowHint)
+        self.owner = owner
+        self.text = text
+        self.action = ""
+        self._accent = QColor(owner.accent)
+        self._t = 0.0
+        self._started = False
+        self._closing = False
+        self._anim_done = None
+        self._hot = self._pressed = ""
+        self._focused = "close"
+        self.setWindowTitle("Armazenamento e limpeza")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setModal(True)
+
+        self._hover = {k: 0.0 for k in (*[b[0] for b in self.BUTTONS], "window_close")}
+        self._press = {k: 0.0 for k in self._hover}
+
+        body_font = self._font(11.5)
+        self._body_h = QFontMetricsF(body_font).boundingRect(
+            QRectF(0, 0, self.W - 2 * self.PAD, 2000),
+            int(Qt.TextFlag.TextWordWrap), text).height()
+        self._content_h = round(self.PAD + 48 + 16 + self._body_h + 20
+                                + 3 * self.BTN_H + 2 * self.BTN_GAP + self.PAD)
+
+        # alvo: centralizado sobre o cartão, dentro da área útil da tela
+        card = owner.card().translated(owner.x(), owner.y())
+        screen = (QGuiApplication.screenAt(card.center().toPoint()) or owner.screen()
+                  or QGuiApplication.primaryScreen())
+        area = screen.availableGeometry() if screen is not None else None
+        tx = card.center().x() - self.W / 2
+        ty = card.center().y() - self._content_h / 2
+        if area is not None:
+            tx = max(area.left() + 8, min(tx, area.right() - self.W - 8))
+            ty = max(area.top() + 8, min(ty, area.bottom() - self._content_h - 8))
+        target = QRectF(round(tx), round(ty), self.W, self._content_h)
+        if source_rect is None or source_rect.width() <= 0 or source_rect.height() <= 0:
+            source_rect = QRectF(target.center().x() - 14, target.center().y() - 14, 28, 28)
+        union = source_rect.united(target).adjusted(-self.SHADOW, -self.SHADOW,
+                                                    self.SHADOW, self.SHADOW)
+        self.setGeometry(int(union.left()), int(union.top()),
+                         int(union.width()), int(union.height()))
+        off = union.topLeft()
+        self._source_local = source_rect.translated(-off)
+        self._target_local = target.translated(-off)
+
+        # geometria dos botões (em coordenadas da janela, na posição final)
+        dx, dy = self._target_local.left(), self._target_local.top()
+        gx = dx + self.PAD
+        gy = dy + self.PAD + 48 + 16 + self._body_h + 20
+        col_w = (self.W - 2 * self.PAD - self.BTN_GAP) / 2
+        self._rects: dict[str, QRectF] = {}
+        for i, (key, _label, _kind) in enumerate(self.BUTTONS):
+            col, row = i % 2, i // 2
+            self._rects[key] = QRectF(gx + col * (col_w + self.BTN_GAP),
+                                      gy + row * (self.BTN_H + self.BTN_GAP),
+                                      col_w, self.BTN_H)
+        self._close_rect = QRectF(dx + self.W - self.PAD - 28, dy + self.PAD, 28, 28)
+        self._body_top = dy + self.PAD + 48 + 16
+
+        self._anim = QVariantAnimation(self)
+        self._anim.valueChanged.connect(self._on_anim)
+        self._anim.finished.connect(self._on_anim_done)
+        self._timer = QTimer(self, interval=16, timeout=self._tick)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+
+    def _font(self, px: float, weight=QFont.Weight.Normal) -> QFont:
+        font = QFont("Segoe UI Variable Display")
+        font.setFamilies(["Segoe UI Variable Display", "Segoe UI"])
+        font.setPixelSize(max(8, round(px)))
+        font.setWeight(weight)
+        return font
+
+    # ----- animação / ciclo de vida -----
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        if self._started:
+            return
+        self._started = True
+        self._timer.start()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus()
+        self._animate_to(1.0, int(DUR["screen"] * 1000))
+
+    def _animate_to(self, target: float, ms: int, done=None) -> None:
+        self._anim_done = done
+        try:
+            self._anim.stop()
+        except RuntimeError:
+            pass
+        if reduce_motion_enabled() or ms <= 0:
+            self._t = target
+            self.update()
+            if done is not None:
+                self._anim_done = None
+                done()
+            return
+        self._anim.setStartValue(float(self._t))
+        self._anim.setEndValue(float(target))
+        self._anim.setDuration(max(1, ms))
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic if target > self._t
+                                  else QEasingCurve.Type.InCubic)
+        self._anim.start()
+
+    def _on_anim(self, value) -> None:
+        self._t = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    def _on_anim_done(self) -> None:
+        done, self._anim_done = self._anim_done, None
+        if done is not None:
+            done()
+
+    def _activate(self, key: str) -> None:
+        if self._closing:
+            return
+        if key == "window_close":
+            key = "close"
+        self._closing = True
+        self.action = "" if key == "close" else key
+        self._animate_to(0.0, int(0.22 * 1000), self._finish_close)
+
+    def _finish_close(self) -> None:
+        self._timer.stop()
+        if self.action:
+            self.accept()
+        else:
+            self.reject()
+
+    def closeEvent(self, e) -> None:
+        if not self._closing and self.isVisible():
+            e.ignore()
+            self._activate("close")
+        else:
+            super().closeEvent(e)
+
+    def _tick(self) -> None:
+        changed = False
+        for k in self._hover:
+            target = 1.0 if (self._hot == k and not self._closing and self._t > .9) else 0.0
+            cur = self._hover[k]
+            new = cur + (target - cur) * 0.4
+            if abs(target - new) < .01:
+                new = target
+            if new != cur:
+                self._hover[k] = new
+                changed = True
+        for k in self._press:
+            target = 1.0 if self._pressed == k else 0.0
+            cur = self._press[k]
+            new = cur + (target - cur) * 0.45
+            if abs(target - new) < .01:
+                new = target
+            if new != cur:
+                self._press[k] = new
+                changed = True
+        if changed:
+            self.update()
+
+    # ----- mouse e teclado -----
+    def _name_at(self, pos: QPointF) -> str:
+        if self._t < .9 or self._closing:
+            return ""
+        if self._close_rect.contains(pos):
+            return "window_close"
+        for key, _label, _kind in self.BUTTONS:
+            if self._rects[key].contains(pos):
+                return key
+        return ""
+
+    def mouseMoveEvent(self, e) -> None:
+        self._hot = self._name_at(e.position())
+        self.setCursor(Qt.CursorShape.PointingHandCursor if self._hot
+                       else Qt.CursorShape.ArrowCursor)
+
+    def leaveEvent(self, _) -> None:
+        self._hot = ""
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton:
+            name = self._name_at(e.position())
+            if name:
+                self._pressed = name
+                e.accept()
+                return
+        e.ignore()
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        pressed, self._pressed = self._pressed, ""
+        if pressed and self._name_at(e.position()) == pressed:
+            self._activate(pressed)
+
+    def keyPressEvent(self, e) -> None:
+        key = e.key()
+        if key == Qt.Key.Key_Escape:
+            self._activate("close")
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._activate(self._focused)
+            return
+        if key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+            keys = [b[0] for b in self.BUTTONS]
+            step = -1 if key == Qt.Key.Key_Backtab else 1
+            if self._focused in keys:
+                self._focused = keys[(keys.index(self._focused) + step) % len(keys)]
+            else:
+                self._focused = keys[0]
+            self.update()
+            return
+        super().keyPressEvent(e)
+
+    # ----- pintura -----
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing
+                         | QPainter.RenderHint.SmoothPixmapTransform)
+        t = max(0.0, min(1.0, self._t))
+        src, dst = self._source_local, self._target_local
+        rect = QRectF(src.x() + (dst.x() - src.x()) * t,
+                      src.y() + (dst.y() - src.y()) * t,
+                      src.width() + (dst.width() - src.width()) * t,
+                      src.height() + (dst.height() - src.height()) * t)
+        op = min(1.0, max(0.0, t * 1.35))
+        radius = RADII["sm"] + (RADII["xl"] - RADII["sm"]) * t
+        p.setOpacity(op)
+
+        # sombra em camadas (respeitando a margem da janela)
+        p.setPen(Qt.PenStyle.NoPen)
+        for i in range(8, 0, -1):
+            grow = i * self.SHADOW / 8.0
+            alpha = int(40 * (1 - i / 9.0) ** 1.8) + 2
+            p.setBrush(black(alpha))
+            p.drawRoundedRect(rect.adjusted(-grow, -grow + 3, grow, grow + 3),
+                              radius + grow, radius + grow)
+
+        # vidro fosco
+        accent = self._accent
+        ar, ag, ab = accent.red(), accent.green(), accent.blue()
+        path = rounded(rect, radius)
+        p.save()
+        p.setClipPath(path)
+        bg = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        bg.setColorAt(0.0, SURFACE["hi"])
+        bg.setColorAt(0.5, SURFACE["base"])
+        bg.setColorAt(1.0, SURFACE["lo"])
+        p.fillRect(rect, bg)
+        glow = QRadialGradient(QPointF(rect.left() + 36, rect.top() - 12), rect.width() * 0.9)
+        glow.setColorAt(0.0, QColor(ar, ag, ab, 58))
+        glow.setColorAt(0.55, QColor(ar, ag, ab, 12))
+        glow.setColorAt(1.0, QColor(ar, ag, ab, 0))
+        p.fillRect(rect, glow)
+        sheen = QLinearGradient(0, rect.top(), 0, rect.top() + 96)
+        sheen.setColorAt(0.0, white(24))
+        sheen.setColorAt(1.0, white(0))
+        p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 96), sheen)
+        p.restore()
+
+        edge = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        edge.setColorAt(0.0, white(SURFACE["border"]))
+        edge.setColorAt(0.4, white(28))
+        edge.setColorAt(1.0, white(18))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QBrush(edge), 1.0))
+        p.drawRoundedRect(rect.adjusted(.5, .5, -.5, -.5), radius, radius)
+
+        content = max(0.0, min(1.0, (t - .3) / .7))
+        if content > 0.01:
+            p.setOpacity(op * content)
+            p.save()
+            p.setClipPath(rounded(rect, radius))
+            self._paint_content(p)
+            p.restore()
+        p.end()
+
+    def _paint_content(self, p: QPainter) -> None:
+        dx, dy = self._target_local.left(), self._target_local.top()
+        accent = self._accent
+
+        # cabeçalho
+        badge = QRectF(dx + self.PAD, dy + self.PAD, 40, 40)
+        draw_badge_icon(p, "menu_item_7", badge)
+        title = QRectF(dx + self.PAD + 52, dy + self.PAD - 2, self.W - 2 * self.PAD - 52 - 40, 24)
+        p.setPen(white(246))
+        p.setFont(self._font(17, QFont.Weight.DemiBold))
+        p.drawText(title, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                   "Armazenamento e limpeza")
+        sub = QRectF(title.left(), title.bottom() + 1, title.width(), 18)
+        p.setPen(white(SURFACE["text_dim"]))
+        p.setFont(self._font(11, QFont.Weight.Medium))
+        p.drawText(sub, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                   "O que o GxGet está guardando no computador")
+
+        # fechar (X) do cabeçalho
+        cl = self._close_rect
+        hov, pr = self._hover["window_close"], self._press["window_close"]
+        p.save()
+        c = cl.center()
+        sc = 1 - 0.03 * pr
+        p.translate(c)
+        p.scale(sc, sc)
+        p.translate(-c)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(white(24 + 42 * hov))
+        p.drawEllipse(cl)
+        draw_icon(p, "close", cl.adjusted(8, 8, -8, -8),
+                  "#ffffff" if hov > .1 else "#b8bcc8")
+        p.restore()
+
+        # texto do resumo
+        body = QRectF(dx + self.PAD, self._body_top, self.W - 2 * self.PAD, self._body_h + 4)
+        p.setPen(white(205))
+        p.setFont(self._font(11.5))
+        p.drawText(body, int(Qt.TextFlag.TextWordWrap) | int(Qt.AlignmentFlag.AlignLeft)
+                   | int(Qt.AlignmentFlag.AlignTop), self.text)
+
+        # botões
+        for key, label, kind in self.BUTTONS:
+            rect = self._rects[key]
+            hov, pr = self._hover[key], self._press[key]
+            p.save()
+            c = rect.center()
+            p.translate(c.x(), c.y() - 1.0 * hov)
+            sc = 1 - 0.03 * pr
+            p.scale(sc, sc)
+            p.translate(-c.x(), -c.y())
+            rr = 10.0
+            p.setPen(Qt.PenStyle.NoPen)
+            if kind == "primary":
+                col = QColor(accent)
+                col = col.lighter(int(100 + 14 * hov))
+                p.setBrush(col)
+                p.drawRoundedRect(rect, rr, rr)
+                txt = QColor("#101014")
+            elif kind == "danger":
+                p.setBrush(QColor(255, 69, 58, int(34 + 26 * hov)))
+                p.drawRoundedRect(rect, rr, rr)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(255, 69, 58, int(70 + 55 * hov)), 1.0))
+                p.drawRoundedRect(rect.adjusted(.5, .5, -.5, -.5), rr, rr)
+                txt = SURFACE["danger"]
+            elif kind == "ghost":
+                p.setBrush(white(int(8 + 16 * hov)))
+                p.drawRoundedRect(rect, rr, rr)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(white(34 + 26 * hov), 1.0))
+                p.drawRoundedRect(rect.adjusted(.5, .5, -.5, -.5), rr, rr)
+                txt = white(230)
+            else:
+                p.setBrush(white(int(22 + 18 * hov)))
+                p.drawRoundedRect(rect, rr, rr)
+                txt = white(238)
+            if self.hasFocus() and self._focused == key:
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 170), 1.5))
+                p.drawRoundedRect(rect.adjusted(-1.5, -1.5, 1.5, 1.5), rr + 1.5, rr + 1.5)
+            p.setPen(txt)
+            p.setFont(self._font(11.5, QFont.Weight.DemiBold
+                                 if kind in ("primary", "danger") else QFont.Weight.Medium))
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+            p.restore()
 
 
 # ---------------- janela ----------------
@@ -784,8 +1331,10 @@ class Widget(QWidget):
             "menu_player": "Tocar as músicas no player local do app, separado do Spotify",
             "menu_item_1": "Adicionar fotos", "menu_item_2": "Pesquisar no Pinterest",
             "menu_item_3": "Vídeo do TikTok (link ou pesquisa)",
-            "menu_item_4": "Ligar/desligar o videoclipe", "menu_item_5": "Ligar/desligar o ajuste livre do vídeo",
+            "menu_item_4": "Ligar/desligar o videoclipe", "menu_item_5": "Ligar/desligar o ajuste livre (fotos, GIFs e vídeos)",
             "menu_item_7": "Armazenamento e limpeza", "menu_item_8": f"Sobre o {APP_NAME}",
+            **{f"menu_fmt_{key}": f"Formato do widget: {name}" for name, key, _ in FORMATS},
+            **{speed_key(v): f"Velocidade dos GIFs e vídeos: {speed_label(v)}" for v in PLAY_SPEEDS},
             **{f"menu_fps_{v}": f"Fluidez do vídeo: {v} fps" for v in VIDEO_FPS}}
 
     def __init__(self, backend: SpotifyBackend):
@@ -802,8 +1351,16 @@ class Widget(QWidget):
         self.opacity = float(self.config.get("opacity", 1.0))
         self.topmost = bool(self.config.get("topmost", True))
         self.motion = bool(self.config.get("motion", True))
+        fmt = str(self.config.get("format", DEFAULT_FORMAT) or DEFAULT_FORMAT)
+        self.format = fmt if fmt in FORMAT_ASPECT else DEFAULT_FORMAT
+        try:
+            speed = float(self.config.get("play_speed", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            speed = 1.0
+        self.play_speed = min(PLAY_SPEEDS, key=lambda v: abs(v - speed))
 
         self.photos = Photos()
+        self.photos.speed = self.play_speed
         self._photo_snapshot = self._photo_folder_snapshot()
         self.index = 0
         self.next_index_: int | None = None
@@ -822,7 +1379,16 @@ class Widget(QWidget):
         self.hover = {b: 0.0 for b in self.BUTTONS + ("grip", "bar", "adjust_done")}
         # gaveta lateral (menu visual): janela própria ao lado do cartão
         self.menu_open = False
-        self.menu_anim = 0.0
+        self.menu_anim = 0.0      # posição da mola (0 fechado .. 1 aberto)
+        self.menu_vel = 0.0
+        self.menu_pressed = ""
+        self._menu_open_t0 = 0.0
+        self._menu_item_anim = [0.0] * len(MENU_ITEMS)
+        self._menu_press = {name: 0.0 for name in
+                            ("menu_close", *MENU_CHIP_KEYS, *(k for k, *_ in MENU_ITEMS))}
+        self._menu_switch_anim = {"menu_item_4": 0.0, "menu_item_5": 0.0, "menu_player": 0.0}
+        self._menu_chip_anim = {key: 0.0 for key in MENU_CHIP_KEYS}
+        self._menu_pill: dict[str, tuple[float, float]] = {}
         self.menu_panel: MenuPanel | None = None
         self._closing_menu = False
         self._menu_card_pos: tuple[int, int] | None = None
@@ -832,6 +1398,8 @@ class Widget(QWidget):
             self.hover[key] = 0.0
         for value in VIDEO_FPS:
             self.hover[f"menu_fps_{value}"] = 0.0
+        for key in MENU_CHIP_KEYS:
+            self.hover[key] = 0.0
         self.pressed = ""
         self.hot = ""
         self.drag = None
@@ -877,6 +1445,22 @@ class Widget(QWidget):
         except (TypeError, ValueError):
             fps = 60
         self.video_fps = fps if fps in VIDEO_FPS else 60
+        # estados iniciais das animações do menu (sem animar no primeiro abrir)
+        for key, active in (("menu_item_4", self.video_mode), ("menu_item_5", self.adjust_free),
+                            ("menu_player", self.local_player)):
+            self._menu_switch_anim[key] = 1.0 if active else 0.0
+        active_blocks = {
+            "menu_format": f"menu_fmt_{self.format}",
+            "menu_speed": speed_key(self.play_speed),
+            "menu_fps": f"menu_fps_{self.video_fps}",
+        }
+        for block_key, _label, chips in MENU_SEGMENTS:
+            idx = 0
+            for i, (chip_key, _text) in enumerate(chips):
+                if chip_key == active_blocks[block_key]:
+                    idx = i
+                    self._menu_chip_anim[chip_key] = 1.0
+            self._menu_pill[block_key] = (float(idx), 0.0)
         self.video_key = ""
         self.video_clip: dict | None = None
         self.video_status = "idle"      # idle | searching | downloading | loading | playing | error
@@ -1002,11 +1586,45 @@ class Widget(QWidget):
 
     # ----- geometria -----
     @property
+    def aspect(self) -> float:
+        """Razão altura / largura do formato atual."""
+        return FORMAT_ASPECT.get(self.format, ASPECT)
+
+    @property
     def s(self) -> float:
-        return self.card_w / 300
+        # escala da interface acompanha a largura e a altura do cartão:
+        # em formatos largos (paisagem/cinema) os controles não ficam gigantes
+        card_h = self.card_w * self.aspect
+        return max(0.25, min(self.card_w / 300, card_h / (300 * ASPECT)))
 
     def card(self) -> QRectF:
-        return QRectF(SHADOW, SHADOW, self.card_w, round(self.card_w * ASPECT))
+        return QRectF(SHADOW, SHADOW, self.card_w, round(self.card_w * self.aspect))
+
+    def _clamp_to_screen(self) -> None:
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        x = max(area.left(), min(self.x(), area.right() - self.width() + 1))
+        y = max(area.top(), min(self.y(), area.bottom() - self.height() + 1))
+        self.move(x, y)
+
+    def set_format(self, key: str) -> None:
+        """Troca o formato retangular do widget mantendo a altura do cartão."""
+        if key not in FORMAT_ASPECT:
+            return
+        name = next(n for n, k, _ in FORMATS if k == key)
+        if key == self.format:
+            self.show_toast(f"Formato: {name}", 1.5)
+            return
+        old_h = self.card().height()
+        self.format = key
+        target = int(round(old_h / self.aspect))
+        self._apply_width(target, save=False)
+        self._clamp_to_screen()
+        self.save()
+        self.show_toast(f"Formato: {name}", 1.8)
+        self.update()
 
     def panel(self) -> QRectF:
         c, s = self.card(), self.s
@@ -1040,7 +1658,7 @@ class Widget(QWidget):
             rects["add_top"] = circle(c.right() - 92 * s, c.top() + 24 * s, 28)
         if self.photos.count > 1 and not self._video_active():
             rects["next_photo"] = circle(c.left() + 24 * s, c.top() + 24 * s, 28)
-        if self.adjust_free:
+        if self.adjust_free and self._adjust_target():
             bar = self._adjust_bar()
             rects["adjust_done"] = QRectF(bar.right() - 74 * s, bar.top() + 3 * s,
                                           70 * s, bar.height() - 6 * s)
@@ -1076,22 +1694,25 @@ class Widget(QWidget):
         body_bottom = max(body_top + 60 * s, h - foot_h)
         avail = body_bottom - body_top
         n = len(MENU_ITEMS)
-        item_h0, fps_h0, gap0 = 30 * s, 46 * s, 4 * s
-        total0 = n * item_h0 + fps_h0 + 2 * gap0
+        nb = len(MENU_SEGMENTS)
+        item_h0, block_h0, gap0 = 30 * s, 46 * s, 4 * s
+        total0 = n * item_h0 + nb * block_h0 + 2 * nb * gap0
         k = min(1.0, avail / max(1.0, total0))
-        item_h, fps_h, gap = item_h0 * k, fps_h0 * k, gap0 * k
-        y = body_top + max(0.0, (avail - (n * item_h + fps_h + 2 * gap)) / 2)
+        item_h, block_h, gap = item_h0 * k, block_h0 * k, gap0 * k
+        y = body_top + max(0.0, (avail - (n * item_h + nb * block_h + 2 * nb * gap)) / 2)
         for key, *_ in MENU_ITEMS:
             if key == "menu_item_7":
-                # bloco da fluidez do vídeo (rótulo + 4 chips), antes de "Armazenamento"
-                y += gap
-                g["menu_fps"] = QRectF(left, y, iw, fps_h)
-                gap_c = 4 * s
-                chip_h = max(12 * s, min(24 * s, fps_h - 20 * s))
-                cw = (iw - 3 * gap_c) / 4
-                for i, value in enumerate(VIDEO_FPS):
-                    g[f"menu_fps_{value}"] = QRectF(left + i * (cw + gap_c), y + fps_h - chip_h, cw, chip_h)
-                y += fps_h + gap
+                # blocos segmentados (formato, velocidade e fluidez), antes de "Armazenamento"
+                for block_key, _label, chips in MENU_SEGMENTS:
+                    y += gap
+                    g[block_key] = QRectF(left, y, iw, block_h)
+                    gap_c = 4 * s
+                    chip_h = max(12 * s, min(24 * s, block_h - 20 * s))
+                    count = max(1, len(chips))
+                    cw = (iw - (count - 1) * gap_c) / count
+                    for i, (chip_key, _text) in enumerate(chips):
+                        g[chip_key] = QRectF(left + i * (cw + gap_c), y + block_h - chip_h, cw, chip_h)
+                    y += block_h + gap
             g[key] = QRectF(left, y, iw, item_h)
             y += item_h
         g["menu_footer"] = QRectF(left, max(y, h - foot_h), iw, foot_h)
@@ -1100,11 +1721,34 @@ class Widget(QWidget):
     def _menu_hit_local(self, pos: QPointF, w: float, h: float) -> str:
         """Item do painel sob o ponto (coordenadas locais do painel)."""
         g = self._menu_local_geom(w, h)
-        names = ["menu_close", *(f"menu_fps_{v}" for v in VIDEO_FPS), *(k for k, *_ in MENU_ITEMS)]
+        names = ["menu_close", *MENU_CHIP_KEYS, *(k for k, *_ in MENU_ITEMS)]
         for name in names:
             if g[name].contains(pos):
                 return name
         return ""
+
+    def _menu_active_chips(self) -> dict[str, str]:
+        return {
+            "menu_format": f"menu_fmt_{self.format}",
+            "menu_speed": speed_key(self.play_speed),
+            "menu_fps": f"menu_fps_{self.video_fps}",
+        }
+
+    def _hide_menu_panel(self) -> None:
+        if self.menu_panel is None or not self.menu_panel.isVisible():
+            return
+        self._closing_menu = True
+        try:
+            self.menu_panel.hide()
+        finally:
+            self._closing_menu = False
+
+    def _reset_menu_motion(self) -> None:
+        self.menu_anim = 0.0
+        self.menu_vel = 0.0
+        self._menu_item_anim = [0.0] * len(MENU_ITEMS)
+        self._menu_press = {k: 0.0 for k in self._menu_press}
+        self.menu_pressed = ""
 
     def open_menu(self) -> None:
         """Abre o menu visual AO LADO do cartão (painel próprio, fora da janela do app)."""
@@ -1114,10 +1758,17 @@ class Widget(QWidget):
         self.drag = None
         self.pressed = ""
         self.hot = ""
+        self.menu_pressed = ""
+        self._menu_open_t0 = time.monotonic()
         if self.menu_panel is None:
             self.menu_panel = MenuPanel(self)
         self.menu_panel.prepare()
         self._menu_card_pos = (self.x(), self.y())
+        if reduce_motion_enabled():
+            # reduzir movimento: aparece direto, sem mola nem cascata
+            self.menu_anim = 1.0
+            self.menu_vel = 0.0
+            self._menu_item_anim = [1.0] * len(MENU_ITEMS)
         self.menu_panel.show()
         self.menu_panel.raise_()
         self.menu_panel.update()
@@ -1128,15 +1779,33 @@ class Widget(QWidget):
             return
         self.menu_open = False
         self.pressed = ""
+        self.menu_pressed = ""
         if self.hot.startswith("menu"):
             self.hot = ""
-        if self.menu_panel is not None and self.menu_panel.isVisible():
-            self._closing_menu = True
-            try:
-                self.menu_panel.hide()
-            finally:
-                self._closing_menu = False
+        visible = self.menu_panel is not None and self.menu_panel.isVisible()
+        if not visible or reduce_motion_enabled():
+            # fechado por clique fora (o Popup já escondeu) ou sem animações
+            self._reset_menu_motion()
+            if visible:
+                self._hide_menu_panel()
+            self.update()
+            return
+        # fecha com a mola ao contrário; o painel só é escondido no fim
         self.update()
+
+    def _menu_item_global_rect(self, name: str) -> QRectF | None:
+        """Retângulo global de um item do menu (ou do botão do menu, como reserva)."""
+        panel = self.menu_panel
+        if panel is not None and panel.isVisible():
+            cr = panel.content_rect()
+            g = self._menu_local_geom(cr.width(), cr.height())
+            r = g.get(name)
+            if r is not None:
+                tl = panel.mapToGlobal(QPoint(int(round(cr.left())), int(round(cr.top()))))
+                return QRectF(tl.x() + r.x(), tl.y() + r.y(), r.width(), r.height())
+        b = self._menu_button_rect()
+        tl = self.mapToGlobal(QPoint(int(round(b.left())), int(round(b.top()))))
+        return QRectF(tl.x(), tl.y(), b.width(), b.height())
 
     def toggle_menu(self) -> None:
         if self.menu_open:
@@ -1180,7 +1849,7 @@ class Widget(QWidget):
     def _max_width(self) -> int:
         screen = self.screen() or QGuiApplication.primaryScreen()
         area = screen.availableGeometry()
-        return int(min(MAX_W, area.width() - 2 * SHADOW, (area.height() - 2 * SHADOW) / ASPECT))
+        return int(min(MAX_W, area.width() - 2 * SHADOW, (area.height() - 2 * SHADOW) / self.aspect))
 
     def _apply_width(self, width: int, save=True, toast=False) -> None:
         self.card_w = max(MIN_W, min(int(width), max(MIN_W, self._max_width())))
@@ -1208,6 +1877,7 @@ class Widget(QWidget):
         self.config.update(x=self.x(), y=self.y(), width=self.card_w, opacity=self.opacity,
                            size=names.get(self.card_w, "personalizado"),
                            topmost=self.topmost, motion=self.motion, glow=self.glow,
+                           format=self.format, play_speed=self.play_speed,
                            pinterest_videos=self.pin_videos)
         try:
             CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -1477,6 +2147,8 @@ class Widget(QWidget):
         self.video_status = "loading"
         self.video_message = "Carregando videoclipe…"
         if self.video_player is not None:
+            # o videoclipe acompanha a música, então toca sempre em velocidade normal
+            self.video_player.set_speed(1.0)
             self.video_player.load(clip["path"])
         self.update()
 
@@ -1627,9 +2299,9 @@ class Widget(QWidget):
         sign = "+" if self.video_offset > 0 else ""
         self.show_toast(f"Sincronia do vídeo: {sign}{self.video_offset:g} s", 1.8)
 
-    # ----- ajuste livre do vídeo (arrastar/zoom) e fluidez -----
+    # ----- ajuste livre (arrastar/zoom) de vídeos, fotos e GIFs, e fluidez -----
     def _adjust_target(self) -> str:
-        """Chave do vídeo que está no fundo agora (videoclipe ou vídeo de slide)."""
+        """Chave do que está no fundo agora (vídeo, foto ou GIF) para o ajuste livre."""
         if self._video_active():
             return self.video_key or "clip"
         if self._pin_video_active():
@@ -1637,10 +2309,22 @@ class Widget(QWidget):
             if not name and 0 <= self.index < self.photos.count:
                 name = str(self.photos.paths[self.index])
             return "slide:" + Path(name).name if name else "slide"
+        if (0 <= self.index < self.photos.count
+                and not self.photos.is_video(self.index)):
+            return "photo:" + self.photos.names[self.index]
         return ""
 
+    def _photo_framing(self, index: int) -> tuple[float, float, float] | None:
+        """Ajuste livre salvo da foto/GIF, ou None quando está no padrão."""
+        if not (0 <= index < self.photos.count) or self.photos.is_video(index):
+            return None
+        zoom, cx, cy = self._video_framing("photo:" + self.photos.names[index])
+        if abs(zoom - 1.0) < 1e-3 and abs(cx - 0.5) < 1e-3 and abs(cy - 0.5) < 1e-3:
+            return None
+        return zoom, cx, cy
+
     def _video_framing(self, key: str) -> tuple[float, float, float]:
-        """(zoom, cx, cy) salvos para o vídeo `key`; padrão = preencher o cartão."""
+        """(zoom, cx, cy) salvos para `key` (vídeo ou foto); padrão = preencher o cartão."""
         data = self.config.get("video_framing")
         entry = data.get(key) if isinstance(data, dict) else None
         zoom, cx, cy = 1.0, 0.5, 0.5
@@ -1673,18 +2357,14 @@ class Widget(QWidget):
     def reset_video_framing(self, key: str = "") -> None:
         key = key or self._adjust_target()
         if not key:
-            self.show_toast("Nenhum vídeo no fundo para ajustar", 1.8)
+            self.show_toast("Nenhuma foto ou vídeo no fundo para ajustar", 1.8)
             return
         self._set_video_framing(key, 1.0, 0.5, 0.5, save=True)
-        self.show_toast("Enquadramento do vídeo centralizado", 1.8)
+        self.show_toast("Enquadramento centralizado", 1.8)
 
     def set_adjust_free(self, enabled: bool | None = None) -> None:
-        """Liga/desliga o ajuste livre: arrastar o vídeo e roda do mouse para zoom."""
+        """Liga/desliga o ajuste livre: arrastar a foto/GIF/vídeo e roda para zoom."""
         enabled = (not self.adjust_free) if enabled is None else bool(enabled)
-        if enabled and not HAS_VIDEO:
-            self.show_toast("Vídeo indisponível nesta instalação", 2.2)
-            self.adjust_free_changed.emit(False)
-            return
         if enabled == self.adjust_free:
             self.adjust_free_changed.emit(self.adjust_free)
             return
@@ -1693,9 +2373,9 @@ class Widget(QWidget):
         self.pressed = ""
         if enabled:
             if self._adjust_target():
-                self.show_toast("Ajuste livre: arraste o vídeo · roda = zoom · duplo clique = centralizar", 3.6)
+                self.show_toast("Ajuste livre: arraste para mover · roda = zoom · duplo clique = centralizar", 3.6)
             else:
-                self.show_toast("Ajuste livre ligado: use quando houver um vídeo no fundo", 3.0)
+                self.show_toast("Ajuste livre ligado: use quando houver foto, GIF ou vídeo no fundo", 3.0)
         else:
             self.show_toast("Ajuste livre desligado", 1.8)
         self._cursor_for(self.hot)
@@ -1715,6 +2395,25 @@ class Widget(QWidget):
         if self.video_player is not None:
             self.video_player.set_max_fps(value)
         self.show_toast(f"Fluidez do vídeo: {value} fps", 1.8)
+        self.update()
+
+    def set_play_speed(self, value: float) -> None:
+        """Velocidade dos GIFs e vídeos: 0,5x, 1x, 1,5x, 2x ou 3x."""
+        try:
+            speed = float(value)
+        except (TypeError, ValueError):
+            speed = 1.0
+        speed = min(PLAY_SPEEDS, key=lambda v: abs(v - speed))
+        self.play_speed = speed
+        self.config["play_speed"] = speed
+        self.save()
+        self.photos.speed = speed
+        self._gif_stamp = None
+        # vídeos de slide (TikTok/Pinterest) acompanham a velocidade na hora;
+        # o videoclipe sincronizado com a música continua em 1x
+        if self.video_player is not None and self._pin_video_active():
+            self.video_player.set_speed(speed)
+        self.show_toast(f"Velocidade: {speed_label(speed)}", 1.8)
         self.update()
 
     def set_local_player(self, enabled: bool | None = None) -> None:
@@ -2351,6 +3050,7 @@ class Widget(QWidget):
             path = str(self.photos.paths[self.index])
             if path != self._pin_video_path:
                 self._pin_video_path = path
+                self.video_player.set_speed(self.play_speed)
                 self.video_player.load(path, loop=should_loop)
             else:
                 self.video_player.set_loop(should_loop)
@@ -3036,33 +3736,22 @@ class Widget(QWidget):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(DATA_DIR)))
 
     def manage_storage(self) -> None:
-        """Janela 'Armazenamento e limpeza': mostra o espaço usado e permite limpar."""
+        """Tela 'Armazenamento e limpeza': mostra o espaço usado e permite limpar."""
         text, _total = self.storage_summary()
-        box = QMessageBox(self)
-        box.setWindowTitle("Armazenamento e limpeza")
-        box.setIcon(QMessageBox.Icon.Information)
-        box.setText("O que o GxGet está guardando no computador")
-        box.setInformativeText(text)
-        btn_tt = box.addButton("Limpar TikTok", QMessageBox.ButtonRole.ActionRole)
-        btn_pin = box.addButton("Limpar Pinterest", QMessageBox.ButtonRole.ActionRole)
-        btn_clip = box.addButton("Limpar videoclipes", QMessageBox.ButtonRole.ActionRole)
-        btn_all = box.addButton("Limpar todos os downloads", QMessageBox.ButtonRole.DestructiveRole)
-        btn_open = box.addButton("Abrir pasta", QMessageBox.ButtonRole.ActionRole)
-        box.addButton("Fechar", QMessageBox.ButtonRole.RejectRole)
-        box.setStyleSheet(MENU_STYLE)
-        self._fit_dialog(box)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is btn_tt:
+        source = self._menu_item_global_rect("menu_item_7")
+        dialog = StorageDialog(self, text, source)
+        dialog.exec()
+        clicked = dialog.action
+        if clicked == "tt":
             freed = self.clear_tiktok_videos(quiet=True)
             self.show_toast(f"Vídeos do TikTok limpos · {human_size(freed)} liberados", 2.4)
-        elif clicked is btn_pin:
+        elif clicked == "pin":
             self.clear_pinterest_cache()
-        elif clicked is btn_clip:
+        elif clicked == "clip":
             self.clear_clip_cache()
-        elif clicked is btn_all:
+        elif clicked == "all":
             self.clear_all_downloads()
-        elif clicked is btn_open:
+        elif clicked == "open":
             self.open_downloads_folder()
 
     def _fit_dialog(self, box: QMessageBox) -> None:
@@ -3120,7 +3809,78 @@ class Widget(QWidget):
         keep_open = self.reveal > .01 and self.vol_open and self.vol_pin
         self.reveal = approach(self.reveal, 1.0 if inside or self.drag or wheel_open or keep_open
                                or self.search_open or self.menu_open else 0.0, 12)
-        self.menu_anim = approach(self.menu_anim, 1.0 if self.menu_open else 0.0, 16)
+        # ----- animações do menu: mola interrompível, cascata, switches e chips -----
+        reduce_motion = reduce_motion_enabled()
+        if reduce_motion:
+            target_m = 1.0 if self.menu_open else 0.0
+            if self.menu_anim != target_m or self.menu_vel:
+                self.menu_anim, self.menu_vel = target_m, 0.0
+                busy = True
+            self._menu_item_anim = [target_m] * len(MENU_ITEMS)
+        else:
+            self.menu_anim, self.menu_vel, m_busy = spring_step(
+                self.menu_anim, self.menu_vel, 1.0 if self.menu_open else 0.0,
+                step, *MOTION_SPRING)
+            busy = busy or m_busy
+            # itens entram em sequência (22 ms entre eles)
+            since_open = now - self._menu_open_t0
+            for i in range(len(MENU_ITEMS)):
+                cur = self._menu_item_anim[i]
+                target_i = (1.0 if (self.menu_open and since_open >= i * 0.022) else 0.0)
+                if self.menu_open and target_i == 0.0:
+                    busy = busy or self.menu_anim < 0.999
+                speed_i = 18.0 if target_i > cur else 24.0
+                new = cur + (target_i - cur) * (1 - math.exp(-step * speed_i))
+                if abs(target_i - new) < .01:
+                    new = target_i
+                if new != cur:
+                    self._menu_item_anim[i] = new
+                    busy = True
+            # switches (videoclipe, ajuste livre, player local)
+            switches = {"menu_item_4": self.video_mode, "menu_item_5": self.adjust_free,
+                        "menu_player": self.local_player}
+            for key, on in switches.items():
+                cur = self._menu_switch_anim[key]
+                target_s = 1.0 if on else 0.0
+                new = cur + (target_s - cur) * (1 - math.exp(-step * 22))
+                if abs(target_s - new) < .01:
+                    new = target_s
+                if new != cur:
+                    self._menu_switch_anim[key] = new
+                    busy = True
+            # chips segmentados e indicador deslizante
+            active_chips = self._menu_active_chips()
+            for block_key, _label, chips in MENU_SEGMENTS:
+                active_key = active_chips[block_key]
+                active_idx = 0
+                for idx, (chip_key, _text) in enumerate(chips):
+                    if chip_key == active_key:
+                        active_idx = idx
+                    cur = self._menu_chip_anim[chip_key]
+                    target_c = 1.0 if chip_key == active_key else 0.0
+                    new = cur + (target_c - cur) * (1 - math.exp(-step * 20))
+                    if abs(target_c - new) < .01:
+                        new = target_c
+                    if new != cur:
+                        self._menu_chip_anim[chip_key] = new
+                        busy = True
+                pos, vel = self._menu_pill.get(block_key, (float(active_idx), 0.0))
+                npos, nvel, pill_busy = spring_step(pos, vel, float(active_idx), step,
+                                                    *PILL_SPRING)
+                if pill_busy or npos != pos or nvel != vel:
+                    self._menu_pill[block_key] = (npos, nvel)
+                    busy = busy or pill_busy
+            # press (escala 0.97) dos itens/botões do menu
+            for key in self._menu_press:
+                cur = self._menu_press[key]
+                target_p = 1.0 if self.menu_pressed == key else 0.0
+                speed_p = 34.0 if target_p > cur else 24.0
+                new = cur + (target_p - cur) * (1 - math.exp(-step * speed_p))
+                if abs(target_p - new) < .01:
+                    new = target_p
+                if new != cur:
+                    self._menu_press[key] = new
+                    busy = True
         # link do Spotify recém-aberto: acorda o backend com frequência até a faixa confirmar
         if now < self._spotify_boost_until:
             if now - self._spotify_boost_at >= 0.15:
@@ -3129,16 +3889,25 @@ class Widget(QWidget):
             busy = True
         elif self._spotify_pending is not None:
             self._spotify_pending = None
-        if self.menu_open and self.menu_panel is not None:
-            if not self.isVisible() or self._hiding:
-                self.close_menu()
+        if self.menu_panel is not None and self.menu_panel.isVisible():
+            if self.menu_open:
+                if not self.isVisible() or self._hiding:
+                    self.close_menu()
+                else:
+                    pos = (self.x(), self.y())
+                    if pos != self._menu_card_pos:
+                        # cartão mudou de lugar com o menu aberto: painel acompanha
+                        self.menu_panel.prepare()
+                        self._menu_card_pos = pos
+                    self.menu_panel.update()
             else:
-                pos = (self.x(), self.y())
-                if self.menu_panel.isVisible() and pos != self._menu_card_pos:
-                    # cartão mudou de lugar com o menu aberto: painel acompanha
-                    self.menu_panel.prepare()
-                    self._menu_card_pos = pos
-                self.menu_panel.update()
+                # fechando com a mola ao contrário: esconde só ao terminar
+                if (reduce_motion or (self.menu_anim <= 0.001
+                                      and abs(self.menu_vel) < 0.02)):
+                    self._reset_menu_motion()
+                    self._hide_menu_panel()
+                else:
+                    self.menu_panel.update()
         if self.search_open:
             self._place_search()
         self.text_anim = approach(self.text_anim, 1.0, 8)
@@ -3266,8 +4035,10 @@ class Widget(QWidget):
     def _draw_photo(self, p, index, born, dpr, blurred, zoom=1.0, dx=0.0, dy=0.0, alpha=1.0):
         c = self.card()
         elapsed = max(0.0, time.monotonic() - born)
-        sharp, blur = self.photos.get(index, c.width(), c.height(), dpr, elapsed)
-        fit = self.framing(index) / 100
+        free = self._photo_framing(index)
+        sharp, blur = self.photos.get(index, c.width(), c.height(), dpr, elapsed, free=free)
+        # enquadramento livre substitui os presets de distância enquanto estiver ativo
+        fit = 1.0 if free is not None else self.framing(index) / 100
         # movimento lento, sentido alternado; foto afastada fica parada
         t = min(1.0, elapsed / 12) if self.motion and fit == 1 else 0.0
         drift = 1.0 + .04 * (t if index % 2 == 0 else 1 - t) if fit == 1 else 1.0
@@ -3283,7 +4054,8 @@ class Widget(QWidget):
         p.setOpacity(max(0.0, min(1.0, alpha)))
         if blurred or fit == 1:
             pm = blur if blurred else sharp
-            p.drawPixmap(target, pm, part(pm))
+            src = QRectF(pm.rect()) if free is not None else part(pm)
+            p.drawPixmap(target, pm, src)
         else:
             # foto menor sobre o próprio desfoque, encostada no topo
             p.drawPixmap(target, blur, part(blur))
@@ -3854,7 +4626,7 @@ class Widget(QWidget):
 
     def _paint_adjust(self, p: QPainter) -> None:
         """Aviso do ajuste livre (topo do cartão) com o zoom atual e o botão Concluir."""
-        if not self.adjust_free or not (self._video_active() or self._pin_video_active()):
+        if not self.adjust_free or not self._adjust_target():
             return
         s = self.s
         bar = self._adjust_bar()
@@ -3903,6 +4675,68 @@ class Widget(QWidget):
             draw_icon(p, "menu", box.adjusted(7 * s, 7 * s, -7 * s, -7 * s))
             p.restore()
 
+    def _paint_menu_segment(self, p: QPainter, area: QRectF, g: dict[str, QRectF],
+                            chips: tuple, active_key: str, enabled: bool, s: float,
+                            label: str, pill_pos: float = 0.0) -> None:
+        """Bloco segmentado estilo Apple (rótulo + chips com indicador deslizante)."""
+        p.setPen(white(128 if enabled else 72))
+        lf = self._font(9.5, QFont.Weight.DemiBold)
+        lf.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.7 * s)
+        p.setFont(lf)
+        label_h = max(11.0, area.height() - 26 * s)
+        p.drawText(QRectF(area.left() + 6 * s, area.top(), area.width() - 12 * s, label_h),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+        first_chip = g[chips[0][0]]
+        last_chip = g[chips[-1][0]]
+        seg_track = QRectF(first_chip.left(), first_chip.top(),
+                           last_chip.right() - first_chip.left(), first_chip.height())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(SURFACE["chip"])
+        seg_r = min(RADII["sm"] * s, seg_track.height() / 2)
+        p.drawRoundedRect(seg_track, seg_r, seg_r)
+
+        # pílula ativa deslizando entre os chips
+        n = len(chips)
+        pos = max(0.0, min(float(max(0, n - 1)), float(pill_pos)))
+        i0 = int(math.floor(pos))
+        i1 = min(n - 1, i0 + 1)
+        fr = pos - i0
+        r0, r1 = g[chips[i0][0]], g[chips[i1][0]]
+        pill = QRectF(r0.left() + (r1.left() - r0.left()) * fr,
+                      r0.top() + (r1.top() - r0.top()) * fr,
+                      r0.width() + (r1.width() - r0.width()) * fr,
+                      r0.height() + (r1.height() - r0.height()) * fr)
+        inner = pill.adjusted(2 * s, 2 * s, -2 * s, -2 * s)
+        cr_ = min(7.5 * s, inner.height() / 2)
+        if enabled:
+            p.setBrush(black(42))
+            p.drawRoundedRect(inner.translated(0, 1 * s), cr_, cr_)
+            p.setBrush(SURFACE["chip_on"])
+            p.drawRoundedRect(inner, cr_, cr_)
+
+        font_px = 10.5 if n <= 4 else 9.2
+        for key, text in chips:
+            chip = g[key]
+            act = max(0.0, min(1.0, self._menu_chip_anim.get(
+                key, 1.0 if key == active_key else 0.0)))
+            chov = self.hover.get(key, 0.0) if enabled else 0.0
+            cpr = self._menu_press.get(key, 0.0)
+            p.save()
+            cc = chip.center()
+            p.translate(cc.x(), cc.y())
+            p.scale(1 - 0.03 * cpr, 1 - 0.03 * cpr)
+            p.translate(-cc.x(), -cc.y())
+            if enabled and chov > .02 and act < .9:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(white(int(20 * chov * (1 - act))))
+                p.drawRoundedRect(chip.adjusted(2 * s, 2 * s, -2 * s, -2 * s), cr_, cr_)
+            alpha = 84 if not enabled else min(255, int(172 + 80 * act + 24 * chov))
+            p.setPen(white(alpha))
+            p.setFont(self._font(font_px, QFont.Weight.DemiBold if act > .5
+                                 else QFont.Weight.Medium))
+            p.drawText(chip, Qt.AlignmentFlag.AlignCenter, text)
+            p.restore()
+
     def _paint_menu_panel(self, p: QPainter, panel: "MenuPanel") -> None:
         """Desenha o menu no padrão visual Apple (macOS/iOS) com vidro fosco e ícones oficiais."""
         W, H = float(panel.width()), float(panel.height())
@@ -3911,18 +4745,19 @@ class Widget(QWidget):
         cw, ch = cr.width(), cr.height()
         s = panel.unit()
         raw = max(0.0, min(1.0, self.menu_anim))
-        # Curva Apple cubic ease-out com slide curto, fade suave e micro-escala
-        anim = 1.0 - (1.0 - raw) ** 4
-        scale = 0.94 + 0.06 * anim
-        off = panel.slide * (1.0 - anim) * 28.0 * s
-        radius = 24 * s
+        radius = RADII["xl"] * s
         p.save()
         p.setClipRect(QRectF(0, 0, W, H))
-        p.setOpacity(max(0.0, min(1.0, anim * 1.15)))
-        center = QPointF(cr.center().x(), cr.center().y())
-        p.translate(center.x() + off, center.y())
+        p.setOpacity(max(0.0, min(1.0, raw * 1.35)))
+        # mola ancorada no botão que acionou o menu (cresce/some a partir dele)
+        btn = self._menu_button_rect()
+        btn_global = self.mapToGlobal(QPoint(round(btn.center().x()),
+                                             round(btn.center().y())))
+        origin = QPointF(panel.mapFromGlobal(btn_global))
+        scale = 0.86 + 0.14 * raw
+        p.translate(origin.x(), origin.y())
         p.scale(scale, scale)
-        p.translate(-center.x(), -center.y())
+        p.translate(-origin.x(), -origin.y())
         body = QRectF(cr)
 
         # Sombra Apple macOS em camadas suaves
@@ -3941,9 +4776,9 @@ class Widget(QWidget):
         p.save()
         p.setClipPath(body_path)
         bg = QLinearGradient(body.topLeft(), body.bottomLeft())
-        bg.setColorAt(0.0, QColor(34, 34, 40, 240))
-        bg.setColorAt(0.5, QColor(24, 24, 28, 242))
-        bg.setColorAt(1.0, QColor(18, 18, 22, 245))
+        bg.setColorAt(0.0, SURFACE["hi"])
+        bg.setColorAt(0.5, SURFACE["base"])
+        bg.setColorAt(1.0, SURFACE["lo"])
         p.fillRect(body, bg)
         # Reflexo sutil da cor da capa no topo
         glow = QRadialGradient(QPointF(body.left() + 30 * s, body.top() - 10 * s), cw * 1.05)
@@ -3994,11 +4829,18 @@ class Widget(QWidget):
                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "Ajustes")
         close = g["menu_close"]
         chv = self.hover.get("menu_close", 0.0)
+        cpr = self._menu_press.get("menu_close", 0.0)
+        p.save()
+        cc = close.center()
+        p.translate(cc.x(), cc.y())
+        p.scale(1 - 0.03 * cpr, 1 - 0.03 * cpr)
+        p.translate(-cc.x(), -cc.y())
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(white(24 + 42 * chv))
         p.drawEllipse(close)
         draw_icon(p, "close", close.adjusted(8 * s, 8 * s, -8 * s, -8 * s),
                   "#ffffff" if chv > .1 else "#b8bcc8")
+        p.restore()
 
         # Linha divisória fina
         p.setPen(QPen(white(20), hline))
@@ -4008,12 +4850,25 @@ class Widget(QWidget):
         # ----- itens estilo macOS System Settings -----
         for idx, (key, label, icon, kind) in enumerate(MENU_ITEMS):
             rect = g[key]
-            enabled = HAS_VIDEO or kind == "action"
+            ia = self._menu_item_anim[idx] if idx < len(self._menu_item_anim) else 1.0
+            if ia <= 0.001:
+                continue
+            enabled = HAS_VIDEO if kind in ("video", "localplayer") else True
             hov = self.hover.get(key, 0.0) if enabled else 0.0
             on = False
             if kind in ("video", "adjust", "localplayer"):
                 on = bool((self.video_mode if kind == "video" else
                            self.adjust_free if kind == "adjust" else self.local_player) and enabled)
+            # cascata + elevação sutil no hover + press 0.97
+            p.save()
+            p.setOpacity(max(0.0, min(1.0, ia)))
+            p.translate(0, (1 - ease_out_cubic(ia)) * 6 * s - hov * 1.2 * s)
+            pr = self._menu_press.get(key, 0.0)
+            if pr > 0.001:
+                rc = rect.center()
+                p.translate(rc.x(), rc.y())
+                p.scale(1 - 0.03 * pr, 1 - 0.03 * pr)
+                p.translate(-rc.x(), -rc.y())
             row = rect.adjusted(1 * s, 1 * s, -1 * s, -1 * s)
             rr = min(10 * s, row.height() * 0.34)
             p.setPen(Qt.PenStyle.NoPen)
@@ -4047,15 +4902,15 @@ class Widget(QWidget):
                 sw = QRectF(rect.right() - 8 * s - sw_w, rect.center().y() - sw_h / 2, sw_w, sw_h)
                 right_pad = sw_w + 16 * s
                 p.setPen(Qt.PenStyle.NoPen)
-                track_color = QColor("#30D158") if on else QColor(120, 120, 128, 92)
-                if hov > .01 and not on:
-                    track_color = QColor(120, 120, 128, 126)
+                st = max(0.0, min(1.0, self._menu_switch_anim.get(key, 1.0 if on else 0.0)))
+                off_col = SURFACE["off_hover"] if hov > .01 and not on else SURFACE["off"]
+                track_color = mix_color(off_col, SURFACE["on"], st)
                 p.setBrush(track_color)
                 p.drawRoundedRect(sw, sw_h / 2, sw_h / 2)
-                # Bolinha branca com sombra suave
+                # Bolinha branca com sombra suave (desliza com a mola da UI)
                 pad = 2.0 * s
                 kd = max(8.0, sw_h - 2 * pad)
-                kx = (sw.right() - pad - kd) if on else (sw.left() + pad)
+                kx = sw.left() + pad + (sw.width() - 2 * pad - kd) * ease_out_cubic(st)
                 knob = QRectF(kx, sw.top() + pad, kd, kd)
                 p.setBrush(black(48))
                 p.drawEllipse(knob.translated(0, 1.0 * s))
@@ -4076,43 +4931,15 @@ class Widget(QWidget):
             if idx < len(MENU_ITEMS) - 1 and MENU_ITEMS[idx + 1][0] != "menu_item_7":
                 p.setPen(QPen(white(16), hline))
                 p.drawLine(QPointF(text_left, rect.bottom()), QPointF(rect.right() - 8 * s, rect.bottom()))
+            p.restore()
 
-        # ----- segmented control Apple para fluidez do vídeo -----
-        fps_area = g["menu_fps"]
-        p.setPen(white(128 if HAS_VIDEO else 72))
-        lf = self._font(9.5, QFont.Weight.DemiBold)
-        lf.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.7 * s)
-        p.setFont(lf)
-        label_h = max(11.0, fps_area.height() - 26 * s)
-        p.drawText(QRectF(fps_area.left() + 6 * s, fps_area.top(), fps_area.width() - 12 * s, label_h),
-                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "FLUIDEZ DO VÍDEO")
-        first_chip = g[f"menu_fps_{VIDEO_FPS[0]}"]
-        last_chip = g[f"menu_fps_{VIDEO_FPS[-1]}"]
-        seg_track = QRectF(first_chip.left(), first_chip.top(), last_chip.right() - first_chip.left(), first_chip.height())
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(118, 118, 128, 62))
-        seg_r = min(9 * s, seg_track.height() / 2)
-        p.drawRoundedRect(seg_track, seg_r, seg_r)
-        for value in VIDEO_FPS:
-            key = f"menu_fps_{value}"
-            chip = g[key]
-            active = self.video_fps == value and HAS_VIDEO
-            chov = self.hover.get(key, 0.0) if HAS_VIDEO else 0.0
-            cr_ = min(7.5 * s, (chip.height() - 4 * s) / 2)
-            inner = chip.adjusted(2 * s, 2 * s, -2 * s, -2 * s)
-            if active:
-                p.setBrush(black(42))
-                p.drawRoundedRect(inner.translated(0, 1 * s), cr_, cr_)
-                p.setBrush(QColor(99, 99, 102, 235))
-                p.drawRoundedRect(inner, cr_, cr_)
-                p.setPen(white(255))
-            else:
-                if chov > .02:
-                    p.setBrush(white(int(20 * chov)))
-                    p.drawRoundedRect(inner, cr_, cr_)
-                p.setPen(white(int(178 + 56 * chov) if HAS_VIDEO else 84))
-            p.setFont(self._font(10.5, QFont.Weight.DemiBold if active else QFont.Weight.Medium))
-            p.drawText(inner, Qt.AlignmentFlag.AlignCenter, f"{value}")
+        # ----- controles segmentados: formato do widget, velocidade e fluidez -----
+        active_by_block = self._menu_active_chips()
+        for block_key, label, chips in MENU_SEGMENTS:
+            enabled = HAS_VIDEO if block_key == "menu_fps" else True
+            pill_x = self._menu_pill.get(block_key, (0.0, 0.0))[0]
+            self._paint_menu_segment(p, g[block_key], g, chips, active_by_block[block_key],
+                                     enabled, s, label, pill_x)
 
         # ----- rodapé discreto -----
         foot = g["menu_footer"]
@@ -4183,12 +5010,29 @@ class Widget(QWidget):
         cy = (max(y0 + sh / 2, min(y0 + vh - sh / 2, req_y)) - y0) / vh
         self._set_video_framing(target, z, cx, cy, save=False)
 
+    def _photo_pan_metrics(self) -> tuple | None:
+        """Medidas da foto/GIF atual para o pan livre (mesma forma do vídeo)."""
+        if not (0 <= self.index < self.photos.count):
+            return None
+        image = self.photos.frame(self.index, 0.0)[0]
+        if image.isNull() or image.width() <= 0 or image.height() <= 0:
+            return None
+        c = self.card()
+        iw, ih = image.width(), image.height()
+        base = max(c.width() / iw, c.height() / ih)
+        return iw, 0.0, ih, c.width() / base, c.height() / base, c.width(), c.height()
+
+    def _adjust_pan_metrics(self, target: str) -> tuple | None:
+        if target.startswith("photo:"):
+            return self._photo_pan_metrics()
+        return self._video_pan_metrics()
+
     def _begin_video_pan(self, globe):
-        """Começa o arrasto do vídeo no ajuste livre (guarda o recorte atual)."""
+        """Começa o arrasto do fundo (vídeo, foto ou GIF) no ajuste livre."""
         target = self._adjust_target()
         zoom, cx, cy = self._video_framing(target)
         pan = None
-        setup = self._video_pan_metrics()
+        setup = self._adjust_pan_metrics(target)
         if setup is not None:
             iw, y0, vh, sw1, sh1, cw, ch = setup
             sw0, sh0 = min(iw, sw1 / zoom), min(vh, sh1 / zoom)
@@ -4249,7 +5093,7 @@ class Widget(QWidget):
         elif name:
             self.pressed = name
         elif self.adjust_free and self._adjust_target():
-            # ajuste livre: arrastar o fundo puxa o vídeo em vez de mover a janela
+            # ajuste livre: arrastar o fundo puxa a foto/GIF/vídeo em vez de mover a janela
             self._begin_video_pan(globe)
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
         else:
@@ -4326,6 +5170,18 @@ class Widget(QWidget):
             actions[name]()
             return
         # ----- itens da gaveta lateral -----
+        if name.startswith("menu_fmt_"):
+            self.close_menu()
+            self.set_format(name[len("menu_fmt_"):])
+            return
+        if name.startswith("menu_speed_"):
+            self.close_menu()
+            try:
+                value = float(name[len("menu_speed_"):])
+            except ValueError:
+                return
+            self.set_play_speed(value)
+            return
         if name.startswith("menu_fps_"):
             self.close_menu()
             try:
@@ -4346,7 +5202,7 @@ class Widget(QWidget):
                  "menu_item_8": self.about}
         if name in items:
             self.close_menu()
-            if name in ("menu_item_4", "menu_item_5") and not HAS_VIDEO:
+            if name == "menu_item_4" and not HAS_VIDEO:
                 return
             items[name]()
 
@@ -4372,7 +5228,7 @@ class Widget(QWidget):
             return
         sign = 1 if delta > 0 else -1
         if self.adjust_free and self._adjust_target():
-            # ajuste livre: a roda do mouse aproxima/afasta o vídeo
+            # ajuste livre: a roda do mouse aproxima/afasta a foto/GIF/vídeo
             target = self._adjust_target()
             zoom, cx, cy = self._video_framing(target)
             zoom = max(ADJUST_ZOOM_MIN, min(ADJUST_ZOOM_MAX, zoom * (1.1 if sign > 0 else 1 / 1.1)))
@@ -4397,7 +5253,7 @@ class Widget(QWidget):
                 key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down)):
             target = self._adjust_target()
             zoom, cx, cy = self._video_framing(target)
-            setup = self._video_pan_metrics()
+            setup = self._adjust_pan_metrics(target)
             if setup is not None:
                 iw, y0, vh, sw1, sh1, cw, ch = setup
                 sw0, sh0 = min(iw, sw1 / zoom), min(vh, sh1 / zoom)
@@ -4470,6 +5326,17 @@ class Widget(QWidget):
         size.addSeparator()
         size.addAction("Aumentar", lambda: self._apply_width(self.card_w + STEP, toast=True))
         size.addAction("Diminuir", lambda: self._apply_width(self.card_w - STEP, toast=True))
+        fmt = menu.addMenu("Formato do widget")
+        fmt_group = QActionGroup(fmt)
+        for name, key, _factor in FORMATS:
+            fmt_group.addAction(check(fmt, name, self.format == key,
+                                      lambda _=False, k=key: self.set_format(k)))
+        speed_menu = menu.addMenu("Velocidade (GIFs e vídeos)")
+        speed_group = QActionGroup(speed_menu)
+        for value in PLAY_SPEEDS:
+            speed_group.addAction(check(speed_menu, speed_label(value),
+                                        abs(self.play_speed - value) < 1e-6,
+                                        lambda _=False, v=value: self.set_play_speed(v)))
         photos = menu.addMenu("Fotos")
         photos.addAction("Adicionar fotos…   Ctrl+O", self.add_photos)
         action = photos.addAction("Remover esta foto", self.remove_current_photo)
@@ -4485,6 +5352,8 @@ class Widget(QWidget):
                                   else "Pausar troca automática", self.toggle_show)
         action.setEnabled(self.photos.count > 1)
         check(photos, "Movimento nas fotos", self.motion, self.set_motion)
+        check(photos, "Ajuste livre (arrastar e zoom)", self.adjust_free, self.set_adjust_free)
+        photos.addAction("Centralizar foto/GIF (enquadramento padrão)", self.reset_video_framing)
         pin = menu.addMenu("Pinterest")
         pin.addAction("Pesquisar fotos e GIFs no Pinterest…   Ctrl+P", self.open_pin_search)
         pin_vid = check(pin, "Incluir vídeos do Pinterest", self.pin_videos, self.set_pin_videos)
@@ -4508,9 +5377,8 @@ class Widget(QWidget):
         action = check(video, "Tocar videoclipe no lugar das fotos", self.video_mode,
                        self.set_video_enabled)
         action.setEnabled(HAS_VIDEO)
-        adj = check(video, "Ajuste livre do vídeo (arrastar e zoom)", self.adjust_free,
+        adj = check(video, "Ajuste livre (arrastar e zoom)", self.adjust_free,
                     self.set_adjust_free)
-        adj.setEnabled(HAS_VIDEO)
         video.addAction("Centralizar vídeo (enquadramento padrão)", self.reset_video_framing)
         fps = video.addMenu("Fluidez do vídeo (FPS)")
         fps.menuAction().setEnabled(HAS_VIDEO)
@@ -4585,10 +5453,12 @@ class Widget(QWidget):
 
 
 MENU_STYLE = """
-QMenu { background:#16161d; color:#f2f2f5; border:1px solid #30303a; padding:6px; }
-QMenu::item { padding:7px 26px 7px 22px; border-radius:6px; }
+QMenu { background:#18181c; color:#f2f2f5; border:1px solid #30303a; padding:8px; }
+QMenu::item { padding:8px 24px 8px 16px; border-radius:10px; }
 QMenu::item:selected { background:#2a2a36; }
-QMenu::separator { height:1px; background:#30303a; margin:5px 8px; }
+QMenu::item:disabled { color:#6d6d78; }
+QMenu::separator { height:1px; background:#30303a; margin:8px 8px; }
+QMenu::indicator { width:14px; height:14px; }
 """
 
 
@@ -4655,8 +5525,8 @@ def main() -> int:
     video_action.triggered.connect(widget.set_video_enabled)
     widget.video_mode_changed.connect(video_action.setChecked)
     tray_menu.addAction(video_action)
-    adjust_action = QAction("Ajuste livre do vídeo", tray_menu, checkable=True, checked=False)
-    adjust_action.setEnabled(HAS_VIDEO)
+    adjust_action = QAction("Ajuste livre (fotos, GIFs e vídeos)", tray_menu, checkable=True,
+                            checked=False)
     adjust_action.triggered.connect(widget.set_adjust_free)
     widget.adjust_free_changed.connect(adjust_action.setChecked)
     tray_menu.addAction(adjust_action)

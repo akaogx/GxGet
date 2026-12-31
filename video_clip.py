@@ -538,6 +538,7 @@ class VideoPlayer(QObject):
         self._at_end = False
         self.max_fps = 60.0           # fluidez: quadros acima disso são descartados
         self._next_frame_at = 0.0
+        self.speed = 1.0              # velocidade de reprodução (0,5x a 3x)
         self._player = None
         self._sink = None
         if MULTIMEDIA_OK:
@@ -547,6 +548,23 @@ class VideoPlayer(QObject):
             self._sink.videoFrameChanged.connect(self._on_frame)
             self._player.mediaStatusChanged.connect(self._on_status)
             self._player.errorOccurred.connect(self._on_error)
+
+    def _apply_speed(self) -> None:
+        if self._player is None:
+            return
+        try:
+            self._player.setPlaybackRate(self.speed)
+        except Exception:
+            pass
+
+    def set_speed(self, rate: float) -> None:
+        """Define a velocidade de reprodução do vídeo (ex.: 2.0 = 2x)."""
+        try:
+            value = float(rate)
+        except (TypeError, ValueError):
+            value = 1.0
+        self.speed = max(0.25, min(4.0, value))
+        self._apply_speed()
 
     def set_max_fps(self, fps: float) -> None:
         """Limita a fluidez do vídeo (30, 60, 120 ou 240 quadros por segundo)."""
@@ -571,6 +589,7 @@ class VideoPlayer(QObject):
         self._player.stop()
         self.set_loop(loop)
         self._player.setSource(QUrl.fromLocalFile(self._source))
+        self._apply_speed()
         self._accept_frames = True
         self._player.play()  # começa a carregar; o widget sincroniza quando ficar pronto
 
@@ -603,6 +622,7 @@ class VideoPlayer(QObject):
     def play(self) -> None:
         if self._player is not None:
             self._at_end = False
+            self._apply_speed()
             self._player.play()
 
     def restart(self) -> None:
@@ -611,6 +631,7 @@ class VideoPlayer(QObject):
             return
         self._at_end = False
         self._next_frame_at = 0.0
+        self._apply_speed()
         self._player.setPosition(0)
         self._player.play()
 

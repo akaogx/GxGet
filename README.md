@@ -17,6 +17,8 @@ configuração, atalho e pasta de fotos próprios — e **começa sempre sem fot
 - 📌 **Pinterest**: busca, ranking por votos, download qualidade original
 - 🎬 **TikTok**: link direto ou busca, download até 1080p
 - 📺 **Videoclipe**: busca no YouTube, cache 1GB, ajuste livre (pan/zoom)
+- 📐 **Formatos do widget**: Retrato, Quadrado, Paisagem (16:9) e Cinema (21:9)
+- ⏩ **Velocidade**: GIFs e vídeos em 0,5x, 1x, 1,5x, 2x ou 3x (menu)
 - 🔊 **Boost >100%**: Equalizer APO integrado
 - 🔄 **Auto-updater**: GitHub Releases, instalação silenciosa
 - ⌨️ **Atalhos**: Ctrl+F (buscar), Ctrl+O (fotos), Ctrl+P (Pinterest), Ctrl+T (TikTok)
