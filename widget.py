@@ -106,7 +106,7 @@ MENU_W = 232
 MENU_MIN_H = 620
 MENU_ITEMS = (
     ("menu_item_0", "Música", "note", "action"),
-    ("menu_player", "Player local", "headphones", "localplayer"),
+    ("menu_player", "Busca no YouTube", "headphones", "localplayer"),
     ("menu_item_4", "Videoclipe", "clapper", "video"),
     ("menu_item_5", "Ajuste livre", "move", "adjust"),
     ("menu_item_1", "Fotos", "photo", "action"),
@@ -1328,7 +1328,7 @@ class Widget(QWidget):
             "next_photo": "Próxima foto", "adjust_done": "Concluir o ajuste livre",
             "menu_btn": "Menu", "menu_close": "Fechar menu",
             "menu_item_0": "Procurar música (Spotify, YouTube, SoundCloud ou link)",
-            "menu_player": "Tocar as músicas no player local do app, separado do Spotify",
+            "menu_player": "Procurar no YouTube em vez do catálogo do Spotify (toca no próprio app)",
             "menu_item_1": "Adicionar fotos", "menu_item_2": "Pesquisar no Pinterest",
             "menu_item_3": "Vídeo do TikTok (link ou pesquisa)",
             "menu_item_4": "Ligar/desligar o videoclipe", "menu_item_5": "Ligar/desligar o ajuste livre (fotos, GIFs e vídeos)",
@@ -2430,12 +2430,10 @@ class Widget(QWidget):
         self.config["local_player"] = enabled
         self.save()
         if enabled:
-            self.show_toast("Player local ligado: toca só no app (sem sync com Spotify)", 2.8)
+            self.show_toast("Busca pelo YouTube ligada (toca no app)", 2.8)
         else:
-            if self.music_player.active:
-                self.music_player.stop()
             self._refresh_backend()
-            self.show_toast("Player local desligado: sincronizado com o Spotify", 2.6)
+            self.show_toast("Busca pelo Spotify ligada (toca no app)", 2.6)
         self.local_player_changed.emit(enabled)
         self.update()
 
@@ -2565,7 +2563,7 @@ class Widget(QWidget):
         placeholder = {
             "pinterest": "Pesquisar fotos e GIFs no Pinterest…",
             "tiktok": "Cole um link do TikTok ou pesquise um vídeo…",
-        }.get(kind, "Pesquisar música (player local) ou colar link do YouTube/SoundCloud…"
+        }.get(kind, "Pesquisar no YouTube ou colar link do YouTube/SoundCloud…"
                 if self.local_player else
                 "Pesquisar no Spotify ou colar link do YouTube/SoundCloud…")
         self.search.setPlaceholderText(placeholder)
@@ -2768,17 +2766,13 @@ class Widget(QWidget):
         items = list(self._search_items)
         self.close_search()
         if track.source == "spotify" and track.url.startswith("spotify:"):
-            if self.local_player:
-                # opção "Player local": toca no próprio app, separado do Spotify
-                local_items = [self._local_track(t) for t in items]
-                self._start_local_playback(local_items, row, track, "Tocando no player local")
-                return
-            # busca por texto (padrão): toca no próprio app do Spotify; o widget acompanha
-            if self.music_player.active:
-                self.music_player.stop()
-            self._play_in_spotify(track)
+            # toca dentro do próprio app (o Spotify não precisa estar aberto):
+            # a faixa do catálogo vira uma busca de áudio no YouTube pelo artista + título
+            local_items = [self._local_track(t) for t in items]
+            self._start_local_playback(local_items, row, local_items[row],
+                                       "Tocando no player local")
             return
-        # link colado do YouTube/SoundCloud: toca no player interno
+        # link colado do YouTube/SoundCloud ou resultado do YouTube: player interno
         self._start_local_playback(items, row, track, "Tocando")
 
     def _local_track(self, track: TrackResult) -> TrackResult:
